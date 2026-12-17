@@ -1,0 +1,22 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Portable WebView2 runtime data (kept in app root)
+.webview2/
+*.WebView2/
+
+# Release / packaging outputs
+/dist/
+*.zip
+*.exe
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo

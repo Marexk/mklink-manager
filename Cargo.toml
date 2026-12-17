@@ -1,0 +1,35 @@
+[package]
+name = "mklink-manager"
+version = "1.0.0"
+edition = "2021"
+description = "Gestor portable en Rust con WebView2 nativo para crear, deshacer y restaurar enlaces simbólicos (/D), enlaces duros (/H) y uniones de directorios (/J) en Windows con manifest por unidad."
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
+walkdir = "2"
+sysinfo = "0.32"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }
+tao = "0.38"
+wry = "0.58"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_RestartManager",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,304 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod drives;
+mod fs_ops;
+mod manifest;
+mod models;
+mod processes;
+
+use axum::{
+    extract::State,
+    http::StatusCode,
+    response::{
+        sse::{Event as SseEvent, KeepAlive, Sse},
+        Html, IntoResponse, Json,
+    },
+    routing::{get, post},
+    Router,
+};
+use futures_util::stream::Stream;
+use models::{
+    ApiError, CheckProcessesRequest, CheckProcessesResponse, CreateLinkRequest,
+    JobStartedResponse, OpenExplorerRequest, PickRequest, PickResponse, ProgressEvent,
+    RestoreLinksRequest, SystemInfoResponse, UndoLinkRequest,
+};
+use std::convert::Infallible;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::{mpsc, Arc};
+use tao::{
+    dpi::LogicalSize,
+    event::{Event, WindowEvent},
+    event_loop::{ControlFlow, EventLoop},
+    window::WindowBuilder,
+};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use tokio_stream::wrappers::BroadcastStream;
+use tokio_stream::StreamExt;
+use wry::{WebContext, WebViewBuilder};
+
+const INDEX_HTML: &str = include_str!("../ui/index.html");
+
+#[derive(Clone)]
+struct AppState {
+    progress_tx: Arc<broadcast::Sender<ProgressEvent>>,
+}
+
+/// Devuelve la carpeta portable `.webview2` dentro de la misma raíz del ejecutable.
+/// De esta forma WebView2 nunca crea perfiles ni residuos en `%APPDATA%` o `%LOCALAPPDATA%`.
+fn portable_webview_data_dir() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+    let data_dir = exe_dir.join(".webview2");
+    let _ = std::fs::create_dir_all(&data_dir);
+    data_dir
+}
+
+fn main() {
+    // 1. Iniciar servidor HTTP + SSE local en un hilo dedicado con Tokio
+    let (addr_tx, addr_rx) = mpsc::channel::<String>();
+
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("No se pudo iniciar el runtime Tokio");
+
+        rt.block_on(async move {
+            let (progress_tx, _) = broadcast::channel::<ProgressEvent>(256);
+            let state = AppState {
+                progress_tx: Arc::new(progress_tx),
+            };
+
+            let app = Router::new()
+                .route("/", get(serve_index))
+                .route("/api/system", get(api_system_info))
+                .route("/api/drives", get(api_list_drives))
+                .route("/api/links", get(api_list_links))
+                .route("/api/pick", post(api_pick_path))
+                .route("/api/check-processes", post(api_check_processes))
+                .route("/api/create", post(api_create_link))
+                .route("/api/undo", post(api_undo_link))
+                .route("/api/restore", post(api_restore_links))
+                .route("/api/open-explorer", post(api_open_explorer))
+                .route("/api/events", get(api_sse_events))
+                .with_state(state);
+
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("No se pudo iniciar el servidor local");
+            let addr = listener.local_addr().unwrap();
+            let url = format!("http://127.0.0.1:{}", addr.port());
+            let _ = addr_tx.send(url);
+
+            axum::serve(listener, app)
+                .await
+                .expect("Error ejecutando el servidor HTTP local");
+        });
+    });
+
+    let url = addr_rx
+        .recv()
+        .expect("No se recibió la dirección del servidor local");
+
+    // 2. Configurar WebView2 en modo 100% portable (solo en la raíz del ejecutable)
+    let webview_data_dir = portable_webview_data_dir();
+    std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_data_dir);
+
+    let event_loop = EventLoop::new();
+    let window = WindowBuilder::new()
+        .with_title("MkLink Manager — Gestor Portable de Enlaces")
+        .with_inner_size(LogicalSize::new(1180.0, 780.0))
+        .with_min_inner_size(LogicalSize::new(860.0, 620.0))
+        .build(&event_loop)
+        .expect("No se pudo crear la ventana principal");
+
+    let mut web_context = WebContext::new(Some(webview_data_dir));
+    let _webview = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_url(&url)
+        .with_background_color((11, 17, 32, 255))
+        .with_devtools(cfg!(debug_assertions))
+        .build(&window)
+        .expect("No se pudo inicializar WebView2. Asegúrate de tener Microsoft Edge WebView2 Runtime instalado.");
+
+    // 3. Bucle de eventos nativo (al cerrar la ventana finaliza la app completa)
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        if let Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            ..
+        } = event
+        {
+            *control_flow = ControlFlow::Exit;
+        }
+    });
+}
+
+async fn serve_index() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+async fn api_system_info() -> Json<SystemInfoResponse> {
+    Json(SystemInfoResponse {
+        is_admin: drives::is_elevated(),
+        os: std::env::consts::OS.to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+    })
+}
+
+async fn api_list_drives() -> impl IntoResponse {
+    let list = tokio::task::spawn_blocking(drives::list_drives)
+        .await
+        .unwrap_or_default();
+    Json(list)
+}
+
+async fn api_list_links() -> impl IntoResponse {
+    let entries = tokio::task::spawn_blocking(|| {
+        let drive_letters: Vec<String> = drives::list_drives()
+            .into_iter()
+            .map(|d| d.letter)
+            .collect();
+        manifest::list_all_entries(&drive_letters)
+    })
+    .await
+    .unwrap_or_default();
+    Json(entries)
+}
+
+async fn api_pick_path(Json(req): Json<PickRequest>) -> Json<PickResponse> {
+    let path = tokio::task::spawn_blocking(move || {
+        if req.link_type.is_file_link() {
+            rfd::FileDialog::new()
+                .set_title("Selecciona el archivo origen para Enlace duro (/H)")
+                .pick_file()
+        } else {
+            rfd::FileDialog::new()
+                .set_title("Selecciona la carpeta origen")
+                .pick_folder()
+        }
+        .map(|p| p.to_string_lossy().to_string())
+    })
+    .await
+    .ok()
+    .flatten();
+
+    Json(PickResponse { path })
+}
+
+async fn api_check_processes(
+    Json(req): Json<CheckProcessesRequest>,
+) -> Json<CheckProcessesResponse> {
+    let procs = tokio::task::spawn_blocking(move || {
+        let p1 = PathBuf::from(req.path.trim());
+        let p2 = req.extra_path.as_deref().map(|s| PathBuf::from(s.trim()));
+        let mut refs: Vec<&std::path::Path> = vec![p1.as_path()];
+        if let Some(ref extra) = p2 {
+            refs.push(extra.as_path());
+        }
+        processes::find_locking_processes(&refs)
+    })
+    .await
+    .unwrap_or_default();
+
+    Json(CheckProcessesResponse { processes: procs })
+}
+
+async fn api_create_link(
+    State(state): State<AppState>,
+    Json(req): Json<CreateLinkRequest>,
+) -> Result<Json<JobStartedResponse>, (StatusCode, Json<ApiError>)> {
+    if req.source_path.trim().is_empty() || req.target_drive.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: "Debes indicar la ruta origen y la unidad destino.".to_string(),
+            }),
+        ));
+    }
+
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let tx = (*state.progress_tx).clone();
+    let job_clone = job_id.clone();
+
+    tokio::task::spawn_blocking(move || {
+        fs_ops::execute_create_link(
+            job_clone,
+            req.source_path,
+            req.target_drive,
+            req.link_type,
+            req.kill_pids,
+            tx,
+        );
+    });
+
+    Ok(Json(JobStartedResponse { job_id }))
+}
+
+async fn api_undo_link(
+    State(state): State<AppState>,
+    Json(req): Json<UndoLinkRequest>,
+) -> Json<JobStartedResponse> {
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let tx = (*state.progress_tx).clone();
+    let job_clone = job_id.clone();
+
+    tokio::task::spawn_blocking(move || {
+        fs_ops::execute_undo_link(job_clone, req.drive, req.entry_id, req.kill_pids, tx);
+    });
+
+    Json(JobStartedResponse { job_id })
+}
+
+async fn api_restore_links(
+    State(state): State<AppState>,
+    Json(req): Json<RestoreLinksRequest>,
+) -> Json<JobStartedResponse> {
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let tx = (*state.progress_tx).clone();
+    let job_clone = job_id.clone();
+
+    tokio::task::spawn_blocking(move || {
+        fs_ops::execute_restore_links(
+            job_clone,
+            req.drive,
+            req.entry_ids,
+            req.backup_existing_conflicts,
+            req.kill_pids,
+            tx,
+        );
+    });
+
+    Json(JobStartedResponse { job_id })
+}
+
+async fn api_open_explorer(Json(req): Json<OpenExplorerRequest>) -> StatusCode {
+    #[cfg(windows)]
+    {
+        let _ = Command::new("explorer").arg(req.path).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = req.path;
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn api_sse_events(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    let rx = state.progress_tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(progress) => {
+            let json = serde_json::to_string(&progress).unwrap_or_default();
+            Some(Ok(SseEvent::default().data(json)))
+        }
+        Err(_) => None,
+    });
+
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}

@@ -1,0 +1,808 @@
+<!DOCTYPE html>
+<html lang="es" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MkLink Manager — Gestor de Enlaces para Windows</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            surface: {
+              900: '#0b1120',
+              800: '#111827',
+              700: '#1e293b',
+            }
+          }
+        }
+      }
+    };
+  </script>
+  <style>
+    body {
+      background: radial-gradient(circle at top right, #172554 0%, #0b1120 45%, #070b14 100%);
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    }
+    .glass {
+      background: rgba(17, 24, 39, 0.78);
+      backdrop-filter: blur(14px);
+      border: 1px solid rgba(148, 163, 184, 0.14);
+    }
+    .progress-stripe {
+      background-image: linear-gradient(
+        45deg,
+        rgba(255, 255, 255, 0.15) 25%,
+        transparent 25%,
+        transparent 50%,
+        rgba(255, 255, 255, 0.15) 50%,
+        rgba(255, 255, 255, 0.15) 75%,
+        transparent 75%,
+        transparent
+      );
+      background-size: 1.25rem 1.25rem;
+      animation: moveStripe 1s linear infinite;
+    }
+    @keyframes moveStripe {
+      from { background-position: 1.25rem 0; }
+      to { background-position: 0 0; }
+    }
+  </style>
+</head>
+<body class="min-h-screen text-slate-100 antialiased selection:bg-indigo-500/40">
+
+  <!-- Barra superior -->
+  <header class="sticky top-0 z-30 glass border-b border-slate-800/80">
+    <div class="max-w-6xl mx-auto px-6 py-4 flex flex-wrap items-center justify-between gap-4">
+      <div class="flex items-center gap-3">
+        <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-indigo-500 to-cyan-500 flex items-center justify-center shadow-lg shadow-indigo-500/25">
+          <svg class="w-6 h-6 text-white" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M13.828 10.172a4 4 0 00-5.656 0l-4 4a4 4 0 105.656 5.656l1.102-1.101m-.758-4.899a4 4 0 005.656 0l4-4a4 4 0 00-5.656-5.656l-1.1 1.1" />
+          </svg>
+        </div>
+        <div>
+          <h1 class="text-lg font-bold tracking-tight text-white">MkLink Manager</h1>
+          <p class="text-xs text-slate-400">Uniones (/J), Symlinks (/D) y Enlaces duros (/H) con manifest por unidad</p>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-3">
+        <span id="adminBadge" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-slate-800 text-slate-300 border border-slate-700">
+          <span class="w-2 h-2 rounded-full bg-slate-500"></span> Verificando permisos...
+        </span>
+        <button onclick="refreshAll()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition flex items-center gap-1.5">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+          </svg>
+          Actualizar
+        </button>
+      </div>
+    </div>
+
+    <!-- Pestañas -->
+    <div class="max-w-6xl mx-auto px-6 flex gap-2 border-t border-slate-800/60">
+      <button id="tab-btn-create" onclick="switchTab('create')" class="tab-btn px-4 py-3 text-sm font-medium border-b-2 border-indigo-500 text-white transition">
+        Crear enlace
+      </button>
+      <button id="tab-btn-manage" onclick="switchTab('manage')" class="tab-btn px-4 py-3 text-sm font-medium border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition flex items-center gap-2">
+        Enlaces y deshacer
+        <span id="linksCountBadge" class="px-2 py-0.5 text-xs rounded-full bg-slate-800 text-slate-300">0</span>
+      </button>
+      <button id="tab-btn-restore" onclick="switchTab('restore')" class="tab-btn px-4 py-3 text-sm font-medium border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition">
+        Restaurar en Windows nuevo
+      </button>
+    </div>
+  </header>
+
+  <main class="max-w-6xl mx-auto px-6 py-8 space-y-6">
+
+    <!-- ==================== TAB 1: CREAR ENLACE ==================== -->
+    <section id="tab-create" class="space-y-6">
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+
+        <!-- Columna izquierda: Origen y tipo -->
+        <div class="lg:col-span-2 glass rounded-2xl p-6 space-y-6">
+          <div>
+            <h2 class="text-base font-semibold text-white">1. Carpeta o archivo origen</h2>
+            <p class="text-xs text-slate-400 mt-0.5">Selecciona el elemento original que se moverá a la unidad destino y se reemplazará por el enlace.</p>
+          </div>
+
+          <div class="flex flex-col sm:flex-row gap-3">
+            <input id="sourcePathInput" type="text" placeholder="Ej: C:\Users\PC\AppData\Local\Athena"
+              oninput="updatePreview()"
+              class="flex-1 bg-slate-900/90 border border-slate-700 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/30 rounded-xl px-4 py-2.5 text-sm text-white placeholder-slate-500 outline-none font-mono" />
+            <button onclick="pickSource()" class="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-sm font-medium transition shadow-lg shadow-indigo-600/20 flex items-center justify-center gap-2 shrink-0">
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
+              </svg>
+              Explorar...
+            </button>
+          </div>
+
+          <!-- Selector de tipo de enlace (J por defecto) -->
+          <div class="space-y-2">
+            <label for="linkTypeSelect" class="block text-sm font-medium text-slate-200">2. Tipo de enlace (<code class="text-cyan-400">mklink</code>)</label>
+            <select id="linkTypeSelect" onchange="updatePreview()"
+              class="w-full bg-slate-900/90 border border-slate-700 focus:border-indigo-500 rounded-xl px-4 py-2.5 text-sm text-white outline-none">
+              <option value="J" selected>/J — Unión de directorios (Directory Junction) [Por defecto]</option>
+              <option value="D">/D — Enlace simbólico de directorio (Directory Symlink)</option>
+              <option value="H">/H — Enlace duro de archivo (Hard Link — mismo volumen NTFS)</option>
+            </select>
+            <p id="linkTypeHint" class="text-xs text-slate-400">
+              Ideal para mover carpetas pesadas (juegos, AppData, cachés) entre discos locales sin requerir permisos de administrador.
+            </p>
+          </div>
+
+          <!-- Selector visual de unidad destino -->
+          <div class="space-y-3">
+            <div>
+              <h3 class="text-sm font-medium text-slate-200">3. Unidad de almacenamiento destino</h3>
+              <p class="text-xs text-slate-400">Se creará automáticamente <code class="text-indigo-300">X:\mklink\&lt;Nombre&gt;</code> y su manifest <code class="text-indigo-300">X:\mklink\mklink.json</code>.</p>
+            </div>
+            <div id="drivesGrid" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div class="text-xs text-slate-400 col-span-full py-4">Cargando unidades...</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Columna derecha: Vista previa y acción -->
+        <div class="glass rounded-2xl p-6 flex flex-col justify-between space-y-6">
+          <div class="space-y-4">
+            <h2 class="text-base font-semibold text-white">Resumen de operación</h2>
+
+            <div class="space-y-3 text-xs">
+              <div class="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+                <div class="text-slate-400 mb-1">Origen (quedará el enlace)</div>
+                <div id="previewSource" class="font-mono text-slate-200 break-all">—</div>
+              </div>
+
+              <div class="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+                <div class="text-slate-400 mb-1">Destino real de los datos</div>
+                <div id="previewTarget" class="font-mono text-cyan-300 break-all">—</div>
+              </div>
+
+              <div class="p-3 rounded-xl bg-slate-900/70 border border-slate-800">
+                <div class="text-slate-400 mb-1">Manifest por unidad</div>
+                <div id="previewManifest" class="font-mono text-indigo-300 break-all">—</div>
+              </div>
+
+              <div class="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+                <div class="text-slate-500 mb-1">Comando Windows</div>
+                <code id="previewCommand" class="text-[11px] text-emerald-400 break-all">mklink /J ...</code>
+              </div>
+            </div>
+          </div>
+
+          <div class="space-y-3">
+            <button id="createBtn" onclick="startCreateFlow()"
+              class="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white font-semibold text-sm shadow-lg shadow-indigo-600/25 transition disabled:opacity-50 disabled:cursor-not-allowed">
+              Verificar procesos y crear enlace
+            </button>
+            <p class="text-[11px] text-slate-400 text-center">
+              Se comprobarán programas en uso antes de mover nada. Con reversión automática si ocurre un error.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: ENLACES ACTIVOS Y DESHACER ==================== -->
+    <section id="tab-manage" class="hidden space-y-5">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 class="text-base font-semibold text-white">Enlaces registrados en manifests</h2>
+          <p class="text-xs text-slate-400">Deshaz cualquier enlace para devolver sus archivos a la ruta original o ábrelo en el Explorador.</p>
+        </div>
+        <select id="filterDriveSelect" onchange="renderLinksList()"
+          class="bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs text-slate-200 outline-none">
+          <option value="ALL">Todas las unidades</option>
+        </select>
+      </div>
+
+      <div id="linksContainer" class="space-y-3"></div>
+    </section>
+
+    <!-- ==================== TAB 3: RESTAURAR EN WINDOWS NUEVO ==================== -->
+    <section id="tab-restore" class="hidden space-y-6">
+      <div class="glass rounded-2xl p-6 space-y-5">
+        <div class="flex flex-wrap items-start justify-between gap-4">
+          <div>
+            <h2 class="text-base font-semibold text-white">Restaurar enlaces tras instalar Windows nuevo</h2>
+            <p class="text-xs text-slate-400 mt-1">
+              Elige una unidad que contenga <code class="text-indigo-300">X:\mklink\mklink.json</code> para recrear los enlaces simbólicos/uniones sin volver a copiar gigabytes de datos.
+            </p>
+          </div>
+          <select id="restoreDriveSelect" onchange="renderRestoreList()"
+            class="bg-slate-900 border border-slate-700 rounded-xl px-4 py-2 text-sm text-white outline-none">
+          </select>
+        </div>
+
+        <label class="flex items-center gap-2.5 p-3 rounded-xl bg-slate-900/70 border border-slate-800 cursor-pointer">
+          <input id="backupConflictsCheckbox" type="checkbox" checked class="w-4 h-4 rounded accent-indigo-500" />
+          <span class="text-xs text-slate-300">
+            Si ya existe una carpeta normal en la ruta origen (ej. creada al abrir una app recién instalada), respaldarla como <code class="text-amber-300">.bak_fecha</code> antes de recrear el enlace.
+          </span>
+        </label>
+
+        <div id="restoreListContainer" class="space-y-2.5"></div>
+
+        <div class="flex justify-end pt-2">
+          <button onclick="startRestoreFlow()"
+            class="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold shadow-lg shadow-emerald-600/20 transition">
+            Recrear enlaces seleccionados
+          </button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- ==================== MODAL: PROCESOS EN USO ==================== -->
+  <div id="processModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/70 backdrop-blur-sm p-4">
+    <div class="glass w-full max-w-lg rounded-2xl p-6 space-y-4 shadow-2xl border border-amber-500/30">
+      <div class="flex items-start gap-3">
+        <div class="w-10 h-10 rounded-xl bg-amber-500/20 text-amber-400 flex items-center justify-center shrink-0">
+          <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+          </svg>
+        </div>
+        <div>
+          <h3 class="text-base font-semibold text-white">Programas usando esta carpeta</h3>
+          <p class="text-xs text-slate-400 mt-0.5">
+            Se detectaron procesos activos que pueden bloquear el movimiento. Confirma cuáles deseas cerrar antes de continuar.
+          </p>
+        </div>
+      </div>
+
+      <div id="processList" class="max-h-60 overflow-y-auto space-y-2 pr-1"></div>
+
+      <div class="flex justify-end gap-2.5 pt-2">
+        <button onclick="closeProcessModal()" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition">
+          Cancelar
+        </button>
+        <button onclick="confirmKillAndProceed()" class="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-xs font-semibold text-white transition">
+          Cerrar seleccionados y continuar
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== MODAL: BARRA DE PROGRESO ==================== -->
+  <div id="progressModal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/75 backdrop-blur-sm p-4">
+    <div class="glass w-full max-w-lg rounded-2xl p-6 space-y-5 shadow-2xl">
+      <div class="flex items-center justify-between">
+        <h3 id="progressTitle" class="text-base font-semibold text-white">Procesando...</h3>
+        <span id="progressPercent" class="text-sm font-bold text-cyan-400 font-mono">0%</span>
+      </div>
+
+      <!-- Barra de progreso -->
+      <div class="w-full h-3.5 bg-slate-800 rounded-full overflow-hidden border border-slate-700">
+        <div id="progressBar" class="h-full bg-gradient-to-r from-indigo-500 via-cyan-400 to-emerald-400 progress-stripe transition-all duration-150" style="width: 0%"></div>
+      </div>
+
+      <div class="space-y-1.5 text-xs">
+        <p id="progressMessage" class="text-slate-200 font-medium">Iniciando...</p>
+        <p id="progressFile" class="text-slate-400 font-mono truncate">—</p>
+      </div>
+
+      <div class="grid grid-cols-3 gap-2 text-center">
+        <div class="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
+          <div class="text-[10px] uppercase tracking-wider text-slate-500">Archivos</div>
+          <div id="progressFilesStat" class="text-xs font-semibold text-slate-200 font-mono mt-0.5">0 / 0</div>
+        </div>
+        <div class="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
+          <div class="text-[10px] uppercase tracking-wider text-slate-500">Transferido</div>
+          <div id="progressBytesStat" class="text-xs font-semibold text-slate-200 font-mono mt-0.5">0 B</div>
+        </div>
+        <div class="p-2.5 rounded-xl bg-slate-900/80 border border-slate-800">
+          <div class="text-[10px] uppercase tracking-wider text-slate-500">Velocidad</div>
+          <div id="progressSpeedStat" class="text-xs font-semibold text-cyan-300 font-mono mt-0.5">0 MB/s</div>
+        </div>
+      </div>
+
+      <div id="progressFooter" class="hidden justify-end pt-1">
+        <button onclick="closeProgressModal()" class="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition">
+          Cerrar
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="fixed bottom-5 right-5 z-50 hidden max-w-md px-4 py-3 rounded-xl shadow-2xl text-sm font-medium border"></div>
+
+  <script>
+    let drives = [];
+    let allLinks = [];
+    let selectedDrive = null;
+    let pendingAction = null;
+    let activeJobId = null;
+
+    function formatBytes(bytes) {
+      if (!bytes || bytes <= 0) return '0 B';
+      const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+      const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+      return `${(bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 2)} ${units[i]}`;
+    }
+
+    function showToast(msg, type = 'info') {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.className = 'fixed bottom-5 right-5 z-50 max-w-md px-4 py-3 rounded-xl shadow-2xl text-sm font-medium border ';
+      if (type === 'error') {
+        el.className += 'bg-rose-950/95 border-rose-500/50 text-rose-100';
+      } else if (type === 'success') {
+        el.className += 'bg-emerald-950/95 border-emerald-500/50 text-emerald-100';
+      } else {
+        el.className += 'bg-slate-900/95 border-indigo-500/50 text-slate-100';
+      }
+      el.classList.remove('hidden');
+      setTimeout(() => el.classList.add('hidden'), 5000);
+    }
+
+    function switchTab(tab) {
+      ['create', 'manage', 'restore'].forEach(t => {
+        document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== tab);
+        const btn = document.getElementById(`tab-btn-${t}`);
+        if (t === tab) {
+          btn.classList.add('border-indigo-500', 'text-white');
+          btn.classList.remove('border-transparent', 'text-slate-400');
+        } else {
+          btn.classList.remove('border-indigo-500', 'text-white');
+          btn.classList.add('border-transparent', 'text-slate-400');
+        }
+      });
+    }
+
+    async function loadSystemInfo() {
+      const res = await fetch('/api/system');
+      const info = await res.json();
+      const badge = document.getElementById('adminBadge');
+      if (info.is_admin) {
+        badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+        badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-400"></span> Administrador';
+      } else {
+        badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30';
+        badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-400"></span> Usuario estándar (/J listo)';
+      }
+    }
+
+    async function loadDrives() {
+      const res = await fetch('/api/drives');
+      drives = await res.json();
+
+      if (!selectedDrive && drives.length > 0) {
+        // Preferir una unidad distinta de C: si existe
+        const nonC = drives.find(d => d.letter !== 'C:');
+        selectedDrive = nonC ? nonC.letter : drives[0].letter;
+      }
+
+      renderDrivesGrid();
+      populateDriveSelects();
+      updatePreview();
+    }
+
+    function renderDrivesGrid() {
+      const grid = document.getElementById('drivesGrid');
+      if (drives.length === 0) {
+        grid.innerHTML = '<div class="text-xs text-slate-400 col-span-full">No se detectaron unidades locales.</div>';
+        return;
+      }
+
+      grid.innerHTML = drives.map(d => {
+        const used = Math.max(0, d.total_bytes - d.free_bytes);
+        const pct = d.total_bytes > 0 ? Math.round((used / d.total_bytes) * 100) : 0;
+        const active = selectedDrive === d.letter;
+        return `
+          <button type="button" onclick="selectDrive('${d.letter}')"
+            class="text-left p-4 rounded-xl border transition ${active
+              ? 'bg-indigo-600/20 border-indigo-400 ring-2 ring-indigo-500/30'
+              : 'bg-slate-900/70 border-slate-800 hover:border-slate-600'}">
+            <div class="flex items-center justify-between mb-1.5">
+              <div class="flex items-center gap-2">
+                <span class="text-base font-bold text-white">${d.letter}</span>
+                <span class="text-xs text-slate-300 truncate max-w-[120px]">${d.label}</span>
+              </div>
+              <span class="text-[10px] px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 font-mono">${d.filesystem}</span>
+            </div>
+            <div class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden my-2">
+              <div class="h-full ${pct > 85 ? 'bg-rose-500' : 'bg-cyan-400'}" style="width: ${pct}%"></div>
+            </div>
+            <div class="flex items-center justify-between text-[11px] text-slate-400">
+              <span>${formatBytes(d.free_bytes)} libres de ${formatBytes(d.total_bytes)}</span>
+              ${d.has_manifest ? `<span class="text-indigo-300 font-medium">${d.manifest_count} enlaces</span>` : ''}
+            </div>
+          </button>
+        `;
+      }).join('');
+    }
+
+    function selectDrive(letter) {
+      selectedDrive = letter;
+      renderDrivesGrid();
+      updatePreview();
+    }
+
+    function populateDriveSelects() {
+      const filter = document.getElementById('filterDriveSelect');
+      const restore = document.getElementById('restoreDriveSelect');
+      const prevFilter = filter.value;
+      const prevRestore = restore.value;
+
+      filter.innerHTML = '<option value="ALL">Todas las unidades</option>' +
+        drives.map(d => `<option value="${d.letter}">${d.letter} (${d.label}) — ${d.manifest_count} enlaces</option>`).join('');
+      if (prevFilter) filter.value = prevFilter;
+
+      const withManifest = drives.filter(d => d.has_manifest);
+      const listForRestore = withManifest.length > 0 ? withManifest : drives;
+      restore.innerHTML = listForRestore.map(d =>
+        `<option value="${d.letter}">${d.letter} (${d.label}) — ${d.manifest_count} en manifest</option>`
+      ).join('');
+      if (prevRestore && listForRestore.some(d => d.letter === prevRestore)) {
+        restore.value = prevRestore;
+      }
+    }
+
+    async function loadLinks() {
+      const res = await fetch('/api/links');
+      allLinks = await res.json();
+      document.getElementById('linksCountBadge').textContent = allLinks.length;
+      renderLinksList();
+      renderRestoreList();
+    }
+
+    function statusBadge(status) {
+      switch (status) {
+        case 'active':
+          return '<span class="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">Activo</span>';
+        case 'ready_to_restore':
+          return '<span class="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">Listo para recrear</span>';
+        case 'source_conflict':
+          return '<span class="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">Conflicto en origen</span>';
+        default:
+          return '<span class="px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-rose-500/15 text-rose-300 border border-rose-500/30">Destino faltante</span>';
+      }
+    }
+
+    function renderLinksList() {
+      const container = document.getElementById('linksContainer');
+      const filterDrive = document.getElementById('filterDriveSelect').value;
+      const items = filterDrive === 'ALL' ? allLinks : allLinks.filter(x => x.drive === filterDrive);
+
+      if (items.length === 0) {
+        container.innerHTML = `
+          <div class="glass rounded-2xl p-10 text-center text-slate-400 text-sm">
+            Aún no hay enlaces registrados en ningún manifest <code class="text-indigo-300">mklink.json</code>.
+          </div>`;
+        return;
+      }
+
+      container.innerHTML = items.map(item => {
+        const e = item.entry;
+        return `
+          <div class="glass rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div class="space-y-1.5 min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-semibold text-white text-sm">${e.name}</span>
+                <span class="px-2 py-0.5 rounded-md text-[11px] font-mono bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">/${e.link_type}</span>
+                ${statusBadge(item.status)}
+                <span class="text-xs text-slate-400">${formatBytes(e.size_bytes)} · ${e.file_count} archivos</span>
+              </div>
+              <div class="text-xs font-mono text-slate-300 truncate" title="${e.source_path}">
+                <span class="text-slate-500">Origen:</span> ${e.source_path}
+              </div>
+              <div class="text-xs font-mono text-cyan-300 truncate" title="${e.target_path}">
+                <span class="text-slate-500">Destino:</span> ${e.target_path}
+              </div>
+            </div>
+
+            <div class="flex flex-wrap items-center gap-2 shrink-0">
+              <button onclick="openExplorer('${e.target_path.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}')"
+                class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 transition">
+                Abrir destino
+              </button>
+              ${item.status === 'ready_to_restore' || item.status === 'source_conflict' ? `
+                <button onclick="restoreSingle('${item.drive}', '${e.id}')"
+                  class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-xs font-medium text-white transition">
+                  Recrear enlace
+                </button>` : ''}
+              ${item.status !== 'target_missing' ? `
+                <button onclick="startUndoFlow('${item.drive}', '${e.id}', '${e.source_path.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}', '${e.target_path.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}')"
+                  class="px-3 py-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-xs font-medium text-white transition">
+                  Deshacer
+                </button>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderRestoreList() {
+      const container = document.getElementById('restoreListContainer');
+      const drive = document.getElementById('restoreDriveSelect').value;
+      const items = allLinks.filter(x => x.drive === drive);
+
+      if (items.length === 0) {
+        container.innerHTML = `<div class="p-6 text-center text-xs text-slate-400 bg-slate-900/50 rounded-xl border border-slate-800">
+          No se encontraron entradas en ${drive || 'la unidad seleccionada'}\\mklink\\mklink.json.
+        </div>`;
+        return;
+      }
+
+      container.innerHTML = items.map(item => {
+        const e = item.entry;
+        const checked = item.status === 'ready_to_restore' || item.status === 'source_conflict';
+        return `
+          <label class="flex items-start gap-3 p-4 rounded-xl bg-slate-900/70 border border-slate-800 hover:border-slate-700 cursor-pointer">
+            <input type="checkbox" class="restore-checkbox mt-1 w-4 h-4 accent-emerald-500" value="${e.id}" ${checked ? 'checked' : ''} />
+            <div class="min-w-0 flex-1 space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="text-sm font-medium text-white">${e.name}</span>
+                <span class="px-2 py-0.5 rounded text-[10px] font-mono bg-indigo-500/20 text-indigo-300">/${e.link_type}</span>
+                ${statusBadge(item.status)}
+              </div>
+              <div class="text-xs font-mono text-slate-400 truncate">${e.source_path} → ${e.target_path}</div>
+            </div>
+          </label>
+        `;
+      }).join('');
+    }
+
+    function updatePreview() {
+      const source = document.getElementById('sourcePathInput').value.trim();
+      const linkType = document.getElementById('linkTypeSelect').value;
+      const hint = document.getElementById('linkTypeHint');
+
+      if (linkType === 'J') {
+        hint.textContent = 'Ideal para mover carpetas pesadas (juegos, AppData, cachés) entre discos locales sin requerir permisos de administrador.';
+      } else if (linkType === 'D') {
+        hint.textContent = 'Enlace simbólico de directorio. Compatible con rutas locales y de red; requiere Administrador o Modo de Desarrollador.';
+      } else {
+        hint.textContent = 'Enlace duro para archivos individuales. Windows exige que el archivo origen y destino estén en la misma unidad NTFS.';
+      }
+
+      const name = source ? source.replace(/[\\/]+$/, '').split(/[\\/]/).pop() : '';
+      const target = (selectedDrive && name) ? `${selectedDrive}\\mklink\\${name}` : '—';
+      const manifest = selectedDrive ? `${selectedDrive}\\mklink\\mklink.json` : '—';
+
+      document.getElementById('previewSource').textContent = source || '—';
+      document.getElementById('previewTarget').textContent = target;
+      document.getElementById('previewManifest').textContent = manifest;
+      document.getElementById('previewCommand').textContent = (source && selectedDrive && name)
+        ? `mklink /${linkType} "${source}" "${target}"`
+        : `mklink /${linkType} "<origen>" "<destino>"`;
+    }
+
+    async function pickSource() {
+      const link_type = document.getElementById('linkTypeSelect').value;
+      const res = await fetch('/api/pick', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ link_type })
+      });
+      const data = await res.json();
+      if (data.path) {
+        document.getElementById('sourcePathInput').value = data.path;
+        updatePreview();
+      }
+    }
+
+    async function openExplorer(path) {
+      await fetch('/api/open-explorer', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path })
+      });
+    }
+
+    async function checkProcesses(path, extra_path = null) {
+      const res = await fetch('/api/check-processes', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path, extra_path })
+      });
+      const data = await res.json();
+      return data.processes || [];
+    }
+
+    function openProcessModal(processes, onConfirm) {
+      pendingAction = onConfirm;
+      const list = document.getElementById('processList');
+      list.innerHTML = processes.map(p => `
+        <label class="flex items-start gap-3 p-3 rounded-xl bg-slate-900/90 border ${p.is_critical ? 'border-rose-500/40' : 'border-slate-800'} cursor-pointer">
+          <input type="checkbox" class="proc-checkbox mt-1 w-4 h-4 accent-amber-500" value="${p.pid}" ${p.is_critical ? '' : 'checked'} />
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2">
+              <span class="text-sm font-medium text-white">${p.name}</span>
+              <span class="text-[11px] font-mono text-slate-400">PID ${p.pid}</span>
+              ${p.is_critical ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300">Sistema</span>' : ''}
+            </div>
+            <div class="text-[11px] text-amber-300/90">${p.reason}</div>
+            ${p.exe_path ? `<div class="text-[10px] font-mono text-slate-500 truncate">${p.exe_path}</div>` : ''}
+          </div>
+        </label>
+      `).join('');
+
+      const modal = document.getElementById('processModal');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+    }
+
+    function closeProcessModal() {
+      pendingAction = null;
+      const modal = document.getElementById('processModal');
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+    }
+
+    function confirmKillAndProceed() {
+      const pids = Array.from(document.querySelectorAll('.proc-checkbox:checked')).map(el => Number(el.value));
+      const action = pendingAction;
+      closeProcessModal();
+      if (action) action(pids);
+    }
+
+    function openProgressModal(title) {
+      document.getElementById('progressTitle').textContent = title;
+      document.getElementById('progressPercent').textContent = '0%';
+      document.getElementById('progressBar').style.width = '0%';
+      document.getElementById('progressBar').classList.add('progress-stripe');
+      document.getElementById('progressMessage').textContent = 'Preparando operación...';
+      document.getElementById('progressFile').textContent = '—';
+      document.getElementById('progressFilesStat').textContent = '0 / 0';
+      document.getElementById('progressBytesStat').textContent = '0 B';
+      document.getElementById('progressSpeedStat').textContent = '0 MB/s';
+      document.getElementById('progressFooter').classList.add('hidden');
+      document.getElementById('progressFooter').classList.remove('flex');
+
+      const modal = document.getElementById('progressModal');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+    }
+
+    function closeProgressModal() {
+      const modal = document.getElementById('progressModal');
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+      refreshAll();
+    }
+
+    async function startCreateFlow() {
+      const source_path = document.getElementById('sourcePathInput').value.trim();
+      const link_type = document.getElementById('linkTypeSelect').value;
+
+      if (!source_path) {
+        showToast('Selecciona primero la carpeta o archivo origen.', 'error');
+        return;
+      }
+      if (!selectedDrive) {
+        showToast('Selecciona una unidad destino.', 'error');
+        return;
+      }
+
+      const execute = async (kill_pids) => {
+        openProgressModal(`Creando enlace /${link_type}`);
+        const res = await fetch('/api/create', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source_path, target_drive: selectedDrive, link_type, kill_pids })
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          closeProgressModal();
+          showToast(data.error || 'Error iniciando operación.', 'error');
+          return;
+        }
+        activeJobId = data.job_id;
+      };
+
+      const procs = await checkProcesses(source_path);
+      if (procs.length > 0) {
+        openProcessModal(procs, execute);
+      } else {
+        execute([]);
+      }
+    }
+
+    async function startUndoFlow(drive, entry_id, source_path, target_path) {
+      const execute = async (kill_pids) => {
+        openProgressModal('Deshaciendo enlace y devolviendo archivos');
+        const res = await fetch('/api/undo', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ drive, entry_id, kill_pids })
+        });
+        const data = await res.json();
+        activeJobId = data.job_id;
+      };
+
+      const procs = await checkProcesses(source_path, target_path);
+      if (procs.length > 0) {
+        openProcessModal(procs, execute);
+      } else {
+        execute([]);
+      }
+    }
+
+    async function restoreSingle(drive, entry_id) {
+      openProgressModal('Recreando enlace');
+      const res = await fetch('/api/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          drive,
+          entry_ids: [entry_id],
+          backup_existing_conflicts: true,
+          kill_pids: []
+        })
+      });
+      const data = await res.json();
+      activeJobId = data.job_id;
+    }
+
+    async function startRestoreFlow() {
+      const drive = document.getElementById('restoreDriveSelect').value;
+      const entry_ids = Array.from(document.querySelectorAll('.restore-checkbox:checked')).map(el => el.value);
+      const backup_existing_conflicts = document.getElementById('backupConflictsCheckbox').checked;
+
+      if (entry_ids.length === 0) {
+        showToast('Selecciona al menos un enlace para recrear.', 'error');
+        return;
+      }
+
+      openProgressModal(`Recreando ${entry_ids.length} enlace(s) desde ${drive}`);
+      const res = await fetch('/api/restore', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ drive, entry_ids, backup_existing_conflicts, kill_pids: [] })
+      });
+      const data = await res.json();
+      activeJobId = data.job_id;
+    }
+
+    function connectSSE() {
+      const es = new EventSource('/api/events');
+      es.onmessage = (event) => {
+        const p = JSON.parse(event.data);
+        if (activeJobId && p.job_id !== activeJobId) return;
+
+        const pct = Math.round(p.percent || 0);
+        document.getElementById('progressPercent').textContent = `${pct}%`;
+        document.getElementById('progressBar').style.width = `${pct}%`;
+        document.getElementById('progressMessage').textContent = p.error ? p.error : p.message;
+        document.getElementById('progressFile').textContent = p.current_file || '—';
+        document.getElementById('progressFilesStat').textContent = `${p.files_done} / ${p.total_files}`;
+        document.getElementById('progressBytesStat').textContent = p.total_bytes > 0
+          ? `${formatBytes(p.bytes_done)} / ${formatBytes(p.total_bytes)}`
+          : formatBytes(p.bytes_done);
+        document.getElementById('progressSpeedStat').textContent = `${(p.speed_bps / (1024 * 1024)).toFixed(1)} MB/s`;
+
+        if (p.finished) {
+          document.getElementById('progressBar').classList.remove('progress-stripe');
+          document.getElementById('progressFooter').classList.remove('hidden');
+          document.getElementById('progressFooter').classList.add('flex');
+          if (p.error) {
+            showToast(p.error, 'error');
+          } else {
+            showToast(p.message, 'success');
+          }
+          refreshAll();
+        }
+      };
+      es.onerror = () => {
+        setTimeout(connectSSE, 2000);
+      };
+    }
+
+    async function refreshAll() {
+      await loadSystemInfo();
+      await loadDrives();
+      await loadLinks();
+    }
+
+    connectSSE();
+    refreshAll();
+  </script>
+</body>
+</html>
