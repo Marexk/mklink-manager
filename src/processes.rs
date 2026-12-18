@@ -24,13 +24,29 @@ fn is_critical_process(pid: u32, name: &str) -> bool {
     CRITICAL_PROCESSES.iter().any(|&c| lower == c)
 }
 
-/// Busca procesos que estén utilizando archivos dentro de `target_path`
-/// combinando Windows Restart Manager (`rstrtmgr.dll`) y escaneo de ejecutables/CWD con `sysinfo`.
+/// Comprueba rápidamente en Windows si un archivo está actualmente bloqueado por otro proceso
+/// intentando abrirlo con `share_mode(0)` (acceso exclusivo temporal).
+#[cfg(windows)]
+fn is_file_locked_exclusive(path: &Path) -> bool {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    match OpenOptions::new().read(true).share_mode(0).open(path) {
+        Ok(_) => false,
+        Err(e) => matches!(e.raw_os_error(), Some(32) | Some(33)), // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+    }
+}
+
+/// Busca procesos que estén utilizando archivos dentro de `paths`
+/// combinando:
+/// 1) Escaneo de ejecutables y directorio de trabajo (`sysinfo`)
+/// 2) Detección activa de archivos con `ERROR_SHARING_VIOLATION` (`share_mode(0)`)
+/// 3) Windows Restart Manager (`rstrtmgr.dll`) priorizando todos los archivos bloqueados
 pub fn find_locking_processes(paths: &[&Path]) -> Vec<LockingProcess> {
     let self_pid = std::process::id();
     let mut found: HashMap<u32, LockingProcess> = HashMap::new();
 
-    // 1. Escaneo rápido con sysinfo (procesos cuyo .exe o directorio de trabajo esté dentro de la carpeta)
+    // 1. Escaneo rápido con sysinfo (procesos cuyo .exe o CWD esté dentro de la carpeta)
     let mut sys = System::new();
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
@@ -90,26 +106,36 @@ pub fn find_locking_processes(paths: &[&Path]) -> Vec<LockingProcess> {
         }
     }
 
-    // 2. Windows Restart Manager API para detectar archivos bloqueados por handles abiertos
+    // 2. Windows Restart Manager API priorizando TODOS los archivos realmente bloqueados
     #[cfg(windows)]
     {
-        let mut candidate_files: Vec<String> = Vec::new();
+        let mut locked_files: Vec<String> = Vec::new();
+        let mut sample_files: Vec<String> = Vec::new();
+
         for &root in paths {
             if root.is_file() {
-                candidate_files.push(root.to_string_lossy().to_string());
+                locked_files.push(root.to_string_lossy().to_string());
             } else if root.is_dir() {
-                // Capamos a 400 archivos para mantener la respuesta ágil (< 1s)
                 for entry in WalkDir::new(root)
-                    .max_depth(6)
+                    .max_depth(10)
                     .into_iter()
                     .filter_map(|e| e.ok())
                     .filter(|e| e.file_type().is_file())
-                    .take(400)
+                    .take(15_000)
                 {
-                    candidate_files.push(entry.path().to_string_lossy().to_string());
+                    let p = entry.path();
+                    if is_file_locked_exclusive(p) {
+                        locked_files.push(p.to_string_lossy().to_string());
+                    } else if sample_files.len() < 300 {
+                        sample_files.push(p.to_string_lossy().to_string());
+                    }
                 }
             }
         }
+
+        // Registrar todos los archivos bloqueados primero, más una muestra general por si hay lecturas compartidas
+        let mut candidate_files = locked_files;
+        candidate_files.extend(sample_files);
 
         if !candidate_files.is_empty() {
             let rm_procs = query_restart_manager(&candidate_files, self_pid);
@@ -152,7 +178,6 @@ fn query_restart_manager(files: &[String], self_pid: u32) -> Vec<LockingProcess>
         return result;
     }
 
-    // Registrar en lotes de 100 archivos
     for chunk in files.chunks(100) {
         let wide_storage: Vec<Vec<u16>> = chunk
             .iter()
@@ -235,7 +260,7 @@ fn query_restart_manager(files: &[String], self_pid: u32) -> Vec<LockingProcess>
     result
 }
 
-/// Cierra los procesos autorizados por el usuario y espera brevemente a que liberen los archivos.
+/// Cierra los procesos autorizados por el usuario y espera hasta que Windows libere sus handles.
 pub fn terminate_processes(pids: &[u32]) -> Result<usize, String> {
     if pids.is_empty() {
         return Ok(0);
@@ -248,7 +273,8 @@ pub fn terminate_processes(pids: &[u32]) -> Result<usize, String> {
     {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Threading::{
-            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+            OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+            PROCESS_TERMINATE,
         };
 
         for &pid in pids {
@@ -256,10 +282,12 @@ pub fn terminate_processes(pids: &[u32]) -> Result<usize, String> {
                 continue;
             }
             unsafe {
-                let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
                 if !handle.is_null() {
                     if TerminateProcess(handle, 1) != 0 {
                         killed += 1;
+                        // Esperar hasta 2 segundos a que el proceso termine realmente y libere archivos
+                        WaitForSingleObject(handle, 2000);
                     }
                     CloseHandle(handle);
                 }
@@ -283,7 +311,6 @@ pub fn terminate_processes(pids: &[u32]) -> Result<usize, String> {
         }
     }
 
-    // Dar tiempo al sistema operativo para liberar handles de archivo
-    std::thread::sleep(std::time::Duration::from_millis(600));
+    std::thread::sleep(std::time::Duration::from_millis(400));
     Ok(killed)
 }

@@ -69,9 +69,14 @@
       </div>
 
       <div class="flex items-center gap-3">
-        <span id="adminBadge" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-slate-800 text-slate-300 border border-slate-700">
-          <span class="w-2 h-2 rounded-full bg-slate-500"></span> Verificando permisos...
-        </span>
+        <div class="relative group">
+          <span id="adminBadge" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-slate-800 text-slate-300 border border-slate-700 cursor-help">
+            <span class="w-2 h-2 rounded-full bg-slate-500"></span> Verificando permisos...
+          </span>
+          <div id="adminTooltip" class="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute right-0 top-full mt-2 w-72 p-3 rounded-xl bg-slate-900/95 border border-slate-700 shadow-2xl text-[11px] leading-relaxed text-slate-200 z-50">
+            Inicia como Administrador para habilitar enlaces simbólicos (/D), mover hacia la unidad C: o modificar carpetas protegidas del sistema.
+          </div>
+        </div>
         <button onclick="refreshAll()" title="Reescanear unidades de almacenamiento y manifests mklink.json" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition flex items-center gap-1.5">
           <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
@@ -493,14 +498,17 @@
       const optD = document.getElementById('linkTypeOptionD');
       const linkSelect = document.getElementById('linkTypeSelect');
 
+      const tooltip = document.getElementById('adminTooltip');
       if (isAdmin) {
-        badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
+        badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 cursor-help';
         badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-400"></span> Administrador';
+        tooltip.textContent = 'Ejecutando con permisos de Administrador: todos los modos (/J, /D, /H) y rutas protegidas están habilitados.';
         optD.disabled = false;
         optD.textContent = '/D — Enlace simbólico de directorio (Directory Symlink)';
       } else {
-        badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30';
-        badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-400"></span> Usuario estándar (/J listo)';
+        badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30 cursor-help';
+        badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-400"></span> Usuario estándar';
+        tooltip.textContent = 'Inicia como Administrador para habilitar enlaces simbólicos (/D), mover hacia la unidad C: o modificar carpetas protegidas del sistema.';
         optD.disabled = true;
         optD.textContent = '/D — Enlace simbólico de directorio (Requiere Administrador)';
         if (linkSelect.value === 'D') {

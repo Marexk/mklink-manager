@@ -120,14 +120,12 @@ pub fn inspect_entry_status(entry: &LinkEntry) -> EntryStatus {
     }
 
     if entry.is_file {
-        // Para enlaces duros (/H), ambos apuntan al mismo archivo en NTFS.
         if source.exists() {
             return EntryStatus::Active;
         }
         return EntryStatus::ReadyToRestore;
     }
 
-    // Para /J y /D comprobamos si `source_path` existe como reparse point.
     if is_reparse_point(source) {
         EntryStatus::Active
     } else if source.exists() {
@@ -155,15 +153,32 @@ pub fn list_all_entries(drives: &[String]) -> Vec<EnrichedLinkEntry> {
     result
 }
 
-/// Genera una ruta destino libre dentro de `X:\mklink\<nombre>` evitando colisiones.
-pub fn resolve_unique_target(drive: &str, base_name: &str) -> PathBuf {
+/// Resuelve la ruta destino dentro de `X:\mklink\<nombre>` sin crear carpetas `_2` por restos fallidos:
+/// - Si `X:\mklink\<nombre>` no existe -> la usa directamente.
+/// - Si existe y pertenece a OTRA entrada activa registrada en `mklink.json` -> desambigua con `_2`, `_3`, etc.
+/// - Si existe pero NO está en `mklink.json` (carpeta huérfana/manual) -> devuelve error claro en lugar de crear `_2` silenciosamente.
+pub fn resolve_target_path(drive: &str, base_name: &str) -> Result<PathBuf, String> {
     let root = mklink_root_dir(drive);
     let candidate = root.join(base_name);
     if !candidate.exists() {
-        return candidate;
+        return Ok(candidate);
     }
 
-    // Si hay extensión (archivo), insertar sufijo antes de la extensión.
+    let manifest = read_manifest(drive)?;
+    let is_registered = manifest.as_ref().map_or(false, |m| {
+        m.entries
+            .iter()
+            .any(|e| Path::new(&e.target_path).to_string_lossy().eq_ignore_ascii_case(&candidate.to_string_lossy()))
+    });
+
+    if !is_registered {
+        return Err(format!(
+            "Ya existe '{}' en la unidad destino y no está registrado en mklink.json (posiblemente un resto de un intento anterior). Bórralo o muévelo antes de volver a intentar.",
+            candidate.display()
+        ));
+    }
+
+    // Colisión legítima con otro enlace distinto registrado en mklink.json
     let path_obj = Path::new(base_name);
     let stem = path_obj
         .file_stem()
@@ -178,8 +193,8 @@ pub fn resolve_unique_target(drive: &str, base_name: &str) -> PathBuf {
         };
         let next = root.join(next_name);
         if !next.exists() {
-            return next;
+            return Ok(next);
         }
     }
-    root.join(format!("{}_{}", base_name, uuid::Uuid::new_v4()))
+    Ok(root.join(format!("{}_{}", base_name, uuid::Uuid::new_v4())))
 }

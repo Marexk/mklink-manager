@@ -1,11 +1,11 @@
 use crate::drives::{extract_drive_letter, get_free_space, is_elevated};
 use crate::manifest::{
     is_reparse_point, mklink_root_dir, normalize_drive, read_manifest, remove_entry,
-    resolve_unique_target, upsert_entry,
+    resolve_target_path, upsert_entry,
 };
 use crate::models::{LinkEntry, LinkType, ProgressEvent};
 use crate::processes::terminate_processes;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use walkdir::WalkDir;
 
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -30,7 +32,47 @@ fn is_protected_system_path(path: &str) -> bool {
         "c:\\program files (x86)",
         "c:\\programdata",
     ];
-    protected.iter().any(|prefix| lower == *prefix || lower.starts_with(&format!("{}\\", prefix)))
+    protected
+        .iter()
+        .any(|prefix| lower == *prefix || lower.starts_with(&format!("{}\\", prefix)))
+}
+
+/// Bloqueo temporal en la ruta origen durante el movimiento:
+/// Crea un archivo exclusivo de 0 bytes en `path` (`share_mode(0)`) para que ninguna otra
+/// aplicación o servicio (ej. NVIDIA, navegadores, launchers) pueda recrear la carpeta origen
+/// ni escribir archivos en ella mientras se realiza la copia.
+struct SourcePathGuard {
+    path: PathBuf,
+    handle: Option<File>,
+}
+
+impl SourcePathGuard {
+    fn acquire(path: &Path) -> Option<Self> {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(windows)]
+        {
+            opts.share_mode(0);
+        }
+        opts.open(path).ok().map(|file| Self {
+            path: path.to_path_buf(),
+            handle: Some(file),
+        })
+    }
+
+    fn release(mut self) {
+        // Primero soltar el handle exclusivo y luego borrar el archivo centinela
+        self.handle.take();
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+impl Drop for SourcePathGuard {
+    fn drop(&mut self) {
+        if self.handle.take().is_some() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }
 
 fn emit(tx: &broadcast::Sender<ProgressEvent>, ev: ProgressEvent) {
@@ -60,7 +102,7 @@ pub fn run_mklink(link_type: LinkType, link_path: &Path, target_path: &Path) -> 
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
             let detail = if !stderr.is_empty() { stderr } else { stdout };
             return Err(format!(
-                "mklink {} falló: {} (Nota: /D suele requerir ejecutar como Administrador o activar el Modo de Desarrollador de Windows).",
+                "mklink {} falló: {} (Nota: /D requiere ejecutar como Administrador o activar el Modo de Desarrollador de Windows).",
                 link_type.as_flag(),
                 detail
             ));
@@ -164,7 +206,7 @@ fn copy_with_progress(
                         job_id: job_id.to_string(),
                         operation: operation.to_string(),
                         phase: "moving".to_string(),
-                        message: "Moviendo archivos...".to_string(),
+                        message: "Moviendo archivos (ruta origen bloqueada temporalmente)...".to_string(),
                         current_file: current_label.clone(),
                         files_done: *files_done,
                         total_files,
@@ -242,9 +284,25 @@ fn copy_with_progress(
     Ok(())
 }
 
-/// Flujo completo para crear un enlace:
-/// 1) Cerrar procesos autorizados -> 2) Escanear y validar espacio -> 3) Mover datos a `<DRIVE>:\mklink\<Nombre>`
-/// 4) Respaldar origen temporalmente -> 5) Ejecutar `mklink` (con rollback si falla) -> 6) Guardar `mklink.json`.
+fn remove_path_best_effort(path: &Path, is_file: bool) {
+    if !path.exists() {
+        return;
+    }
+    let _ = if is_file {
+        fs::remove_file(path)
+    } else {
+        fs::remove_dir_all(path)
+    };
+}
+
+/// Flujo seguro para crear un enlace con bloqueo temporal de la ruta origen y rollback completo:
+/// 1) Validar permisos y rutas
+/// 2) Cerrar procesos autorizados
+/// 3) Aislar atómicamente `source` -> `source.__mklink_moving_<id>` y colocar bloqueo exclusivo en `source`
+///    (así ninguna otra app puede acceder ni recrear la carpeta mientras copiamos, y si algo sigue abierto falla al instante sin ensuciar destino)
+/// 4) Copiar datos a `<DRIVE>:\mklink\<Nombre>` (si falla, limpia destino + quita bloqueo + restaura `source`)
+/// 5) Soltar bloqueo y ejecutar `mklink` (si falla, limpia destino + restaura `source`)
+/// 6) Eliminar `staging` y guardar `mklink.json`.
 pub fn execute_create_link(
     job_id: String,
     source_path_str: String,
@@ -300,6 +358,9 @@ pub fn execute_create_link(
             .ok_or_else(|| "No se pudo determinar el nombre de la carpeta/archivo origen.".to_string())?
             .to_string();
 
+        // Validar destino antes de tocar el origen (evita crear carpetas `_2` por restos no registrados)
+        let target = resolve_target_path(&drive, &base_name)?;
+
         // 1. Cerrar procesos si el usuario dio permiso
         if !kill_pids.is_empty() {
             emit(
@@ -330,7 +391,7 @@ pub fn execute_create_link(
                 job_id: job_id.clone(),
                 operation: "create".to_string(),
                 phase: "scanning".to_string(),
-                message: "Analizando archivos y calculando tamaño...".to_string(),
+                message: "Analizando archivos y bloqueando carpeta origen...".to_string(),
                 current_file: source.to_string_lossy().to_string(),
                 files_done: 0,
                 total_files: 0,
@@ -357,23 +418,48 @@ pub fn execute_create_link(
             }
         }
 
-        // 3. Preparar D:\mklink y mover los datos
-        let mklink_root = mklink_root_dir(&drive);
-        fs::create_dir_all(&mklink_root)
-            .map_err(|e| format!("No se pudo crear {}: {}", mklink_root.display(), e))?;
+        // 3. Aislar atómicamente la carpeta origen ANTES de copiar (hace inaccesible la ruta para otras apps
+        //    y detecta al instante cualquier archivo todavía bloqueado antes de crear nada en destino)
+        let short_id = &uuid::Uuid::new_v4().to_string()[..8];
+        let staging_source = PathBuf::from(format!("{}.__mklink_moving_{}", source.display(), short_id));
+        if let Err(e) = fs::rename(&source, &staging_source) {
+            return Err(format!(
+                "No se pudo aislar la carpeta origen porque otro proceso o servicio del sistema sigue usándola ({}). Cierra la aplicación que la usa e inténtalo de nuevo.",
+                e
+            ));
+        }
 
-        let target = resolve_unique_target(&drive, &base_name);
-        copy_with_progress(
-            &source,
+        // Colocar bloqueo exclusivo temporal en la ruta original para impedir que otras apps la recreen durante la copia
+        let path_guard = SourcePathGuard::acquire(&source);
+
+        // 4. Preparar D:\mklink y copiar desde `staging_source` -> `target`
+        let mklink_root = mklink_root_dir(&drive);
+        if let Err(e) = fs::create_dir_all(&mklink_root) {
+            drop(path_guard);
+            let _ = fs::rename(&staging_source, &source);
+            return Err(format!("No se pudo crear {}: {}", mklink_root.display(), e));
+        }
+
+        if let Err(err) = copy_with_progress(
+            &staging_source,
             &target,
             total_files,
             total_bytes,
             &job_id,
             "create",
             &tx,
-        )?;
+        ) {
+            // ROLLBACK COMPLETO: limpiar copia parcial en destino, quitar bloqueo y restaurar origen
+            remove_path_best_effort(&target, is_file);
+            drop(path_guard);
+            let _ = fs::rename(&staging_source, &source);
+            return Err(format!(
+                "{} (Se limpió la copia parcial y se restauró la carpeta origen sin cambios).",
+                err
+            ));
+        }
 
-        // 4. Renombrar origen temporalmente (red de seguridad para rollback)
+        // 5. Soltar el bloqueo exclusivo y ejecutar mklink inmediatamente
         emit(
             &tx,
             ProgressEvent {
@@ -393,38 +479,19 @@ pub fn execute_create_link(
             },
         );
 
-        let short_id = &uuid::Uuid::new_v4().to_string()[..8];
-        let backup_source = PathBuf::from(format!("{}.__mklink_tmp_{}", source.display(), short_id));
-        if let Err(e) = fs::rename(&source, &backup_source) {
-            // Limpiar copia en destino si no se pudo mover el origen (probablemente un archivo sigue abierto)
-            let _ = if is_file {
-                fs::remove_file(&target)
-            } else {
-                fs::remove_dir_all(&target)
-            };
-            return Err(format!(
-                "No se pudo liberar la carpeta origen (posiblemente un proceso sigue usándola): {}",
-                e
-            ));
+        if let Some(guard) = path_guard {
+            guard.release();
         }
 
-        // 5. Ejecutar mklink (con rollback automático si falla)
         if let Err(err) = run_mklink(link_type, &source, &target) {
-            let _ = fs::rename(&backup_source, &source);
-            let _ = if is_file {
-                fs::remove_file(&target)
-            } else {
-                fs::remove_dir_all(&target)
-            };
+            // ROLLBACK COMPLETO si mklink falla
+            remove_path_best_effort(&target, is_file);
+            let _ = fs::rename(&staging_source, &source);
             return Err(err);
         }
 
-        // Eliminar respaldo temporal del origen ahora que el enlace existe y funciona
-        let _ = if is_file {
-            fs::remove_file(&backup_source)
-        } else {
-            fs::remove_dir_all(&backup_source)
-        };
+        // Eliminar el respaldo temporal en origen ahora que el enlace está activo
+        remove_path_best_effort(&staging_source, is_file);
 
         // 6. Registrar en <DRIVE>:\mklink\mklink.json
         emit(
@@ -511,9 +578,7 @@ pub fn execute_create_link(
     }
 }
 
-/// Flujo completo para deshacer un enlace (operación inversa):
-/// 1) Cerrar procesos -> 2) Quitar enlace -> 3) Mover archivos de vuelta al origen con barra de progreso
-/// 4) Eliminar copia en `<DRIVE>:\mklink\<Nombre>` -> 5) Quitar entrada de `mklink.json`.
+/// Flujo completo para deshacer un enlace (operación inversa) con rollback seguro.
 pub fn execute_undo_link(
     job_id: String,
     drive: String,
@@ -621,29 +686,39 @@ pub fn execute_undo_link(
             ));
         }
 
-        // 4. Mover los archivos de regreso a source_path
+        // 4. Copiar hacia una carpeta temporal en origen y renombrar atómicamente (bloqueando acceso durante la copia)
         if let Some(parent) = source.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("No se pudo crear carpeta padre {}: {}", parent.display(), e))?;
         }
 
+        let short_id = &uuid::Uuid::new_v4().to_string()[..8];
+        let staging_restore = PathBuf::from(format!("{}.__mklink_restore_{}", source.display(), short_id));
+        let path_guard = SourcePathGuard::acquire(&source);
+
         if let Err(err) = copy_with_progress(
             &target,
-            &source,
+            &staging_restore,
             total_files,
             total_bytes,
             &job_id,
             "undo",
             &tx,
         ) {
-            // Rollback: limpiar copia parcial y restaurar el enlace para no romper la app
-            let _ = if entry.is_file {
-                fs::remove_file(&source)
-            } else {
-                fs::remove_dir_all(&source)
-            };
+            remove_path_best_effort(&staging_restore, entry.is_file);
+            drop(path_guard);
             let _ = run_mklink(entry.link_type, &source, &target);
             return Err(format!("Error devolviendo archivos (enlace restaurado): {}", err));
+        }
+
+        if let Some(guard) = path_guard {
+            guard.release();
+        }
+
+        if let Err(e) = fs::rename(&staging_restore, &source) {
+            remove_path_best_effort(&staging_restore, entry.is_file);
+            let _ = run_mklink(entry.link_type, &source, &target);
+            return Err(format!("No se pudo finalizar la restauración en origen (enlace restaurado): {}", e));
         }
 
         // 5. Limpiar destino en <DRIVE>:\mklink y eliminar del manifest
@@ -666,11 +741,7 @@ pub fn execute_undo_link(
             },
         );
 
-        let _ = if entry.is_file {
-            fs::remove_file(&target)
-        } else {
-            fs::remove_dir_all(&target)
-        };
+        remove_path_best_effort(&target, entry.is_file);
         remove_entry(&clean_drive, &entry.id)?;
 
         Ok(entry)
