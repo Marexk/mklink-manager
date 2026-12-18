@@ -187,6 +187,32 @@
           </div>
 
           <div class="space-y-3">
+            <div class="space-y-2">
+              <div class="text-xs font-medium text-slate-300">Modo de protección durante el movimiento</div>
+              <div class="space-y-1.5 text-xs">
+                <label class="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-900/75 border border-slate-800 hover:border-indigo-500/50 cursor-pointer">
+                  <input type="radio" name="moveStrategy" value="close_before_link" checked class="mt-0.5 accent-indigo-500" />
+                  <div>
+                    <div class="font-medium text-white">Detener procesos antes del enlace</div>
+                    <div class="text-[11px] text-slate-400">Copia primero, cierra procesos en uso justo antes de vaciar la ruta y enlaza al instante.</div>
+                  </div>
+                </label>
+                <label class="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-900/75 border border-slate-800 hover:border-indigo-500/50 cursor-pointer">
+                  <input type="radio" name="moveStrategy" value="read_only" class="mt-0.5 accent-indigo-500" />
+                  <div>
+                    <div class="font-medium text-white">Solo lectura durante la copia</div>
+                    <div class="text-[11px] text-slate-400">Cambia los archivos origen a solo lectura mientras se copian para evitar escritura.</div>
+                  </div>
+                </label>
+                <label class="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-900/75 border border-slate-800 hover:border-indigo-500/50 cursor-pointer">
+                  <input type="radio" name="moveStrategy" value="isolate" class="mt-0.5 accent-indigo-500" />
+                  <div>
+                    <div class="font-medium text-white">Aislamiento estricto de ruta</div>
+                    <div class="text-[11px] text-slate-400">Renombra y bloquea la carpeta origen antes de copiar para impedir acceso a otras apps.</div>
+                  </div>
+                </label>
+              </div>
+            </div>
             <div id="adminWarningBox" class="hidden p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-xs text-amber-200"></div>
             <button id="createBtn" onclick="startCreateFlow()"
               class="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white font-semibold text-sm shadow-lg shadow-indigo-600/25 transition disabled:opacity-50 disabled:cursor-not-allowed">
@@ -860,6 +886,7 @@
     async function startCreateFlow() {
       const source_path = document.getElementById('sourcePathInput').value.trim();
       const link_type = document.getElementById('linkTypeSelect').value;
+      const strategy = document.querySelector('input[name="moveStrategy"]:checked')?.value || 'close_before_link';
 
       if (!source_path) {
         showToast('Selecciona primero la carpeta o archivo origen.', 'error');
@@ -887,7 +914,7 @@
         const res = await fetch('/api/create', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ source_path, target_drive: selectedDrive, link_type, kill_pids })
+          body: JSON.stringify({ source_path, target_drive: selectedDrive, link_type, strategy, kill_pids })
         });
         const data = await res.json();
         if (!res.ok) {

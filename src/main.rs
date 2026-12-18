@@ -263,6 +263,7 @@ async fn api_create_link(
             req.source_path,
             req.target_drive,
             req.link_type,
+            req.strategy,
             req.kill_pids,
             tx,
         );

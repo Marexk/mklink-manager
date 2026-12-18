@@ -154,11 +154,31 @@ pub struct CheckProcessesResponse {
     pub processes: Vec<LockingProcess>,
 }
 
+/// Estrategia de protección durante el movimiento de archivos antes de crear el enlace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveStrategy {
+    /// Renombra y bloquea la ruta origen antes de copiar para impedir acceso a otras apps.
+    Isolate,
+    /// Marca los archivos origen como solo lectura mientras se copian para evitar escrituras.
+    ReadOnly,
+    /// Copia primero, cierra procesos justo antes del enlace, vacía la ruta y enlaza al instante.
+    CloseBeforeLink,
+}
+
+impl Default for MoveStrategy {
+    fn default() -> Self {
+        Self::CloseBeforeLink
+    }
+}
+
 #[derive(Debug, Deserialize)]
 pub struct CreateLinkRequest {
     pub source_path: String,
     pub target_drive: String,
     pub link_type: LinkType,
+    #[serde(default)]
+    pub strategy: MoveStrategy,
     #[serde(default)]
     pub kill_pids: Vec<u32>,
 }

@@ -1,6 +1,7 @@
 use crate::models::LockingProcess;
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use walkdir::WalkDir;
 
@@ -16,12 +17,48 @@ const CRITICAL_PROCESSES: &[&str] = &[
     "fontdrvhost.exe",
 ];
 
+/// Procesos auxiliares administrados por Windows que no deben relanzarse manualmente.
+const SKIP_RELAUNCH_NAMES: &[&str] = &[
+    "svchost.exe",
+    "conhost.exe",
+    "dllhost.exe",
+    "rundll32.exe",
+    "backgroundtaskhost.exe",
+    "runtimebroker.exe",
+    "searchindexer.exe",
+    "searchprotocolhost.exe",
+    "taskhostw.exe",
+    "wmiprvse.exe",
+    "sihost.exe",
+];
+
+/// Información capturada antes de cerrar un proceso para poder reabrirlo al terminar la operación.
+#[derive(Debug, Clone)]
+pub struct ClosedProcessInfo {
+    pub name: String,
+    pub exe_path: PathBuf,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+}
+
 fn is_critical_process(pid: u32, name: &str) -> bool {
     if pid <= 4 {
         return true;
     }
     let lower = name.to_ascii_lowercase();
     CRITICAL_PROCESSES.iter().any(|&c| lower == c)
+}
+
+fn should_skip_relaunch(name: &str, args: &[String]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if SKIP_RELAUNCH_NAMES.iter().any(|&s| lower == s) {
+        return true;
+    }
+    // Evitar relanzar subprocesos internos de Chromium/Electron (--type=renderer, --type=gpu-process, etc.)
+    if args.iter().any(|a| a.starts_with("--type=")) {
+        return true;
+    }
+    false
 }
 
 /// Comprueba rápidamente en Windows si un archivo está actualmente bloqueado por otro proceso
@@ -33,20 +70,16 @@ fn is_file_locked_exclusive(path: &Path) -> bool {
 
     match OpenOptions::new().read(true).share_mode(0).open(path) {
         Ok(_) => false,
-        Err(e) => matches!(e.raw_os_error(), Some(32) | Some(33)), // ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
+        Err(e) => matches!(e.raw_os_error(), Some(32) | Some(33)),
     }
 }
 
 /// Busca procesos que estén utilizando archivos dentro de `paths`
-/// combinando:
-/// 1) Escaneo de ejecutables y directorio de trabajo (`sysinfo`)
-/// 2) Detección activa de archivos con `ERROR_SHARING_VIOLATION` (`share_mode(0)`)
-/// 3) Windows Restart Manager (`rstrtmgr.dll`) priorizando todos los archivos bloqueados
+/// combinando `sysinfo`, prueba `share_mode(0)` y Windows Restart Manager (`rstrtmgr.dll`).
 pub fn find_locking_processes(paths: &[&Path]) -> Vec<LockingProcess> {
     let self_pid = std::process::id();
     let mut found: HashMap<u32, LockingProcess> = HashMap::new();
 
-    // 1. Escaneo rápido con sysinfo (procesos cuyo .exe o CWD esté dentro de la carpeta)
     let mut sys = System::new();
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
@@ -106,7 +139,6 @@ pub fn find_locking_processes(paths: &[&Path]) -> Vec<LockingProcess> {
         }
     }
 
-    // 2. Windows Restart Manager API priorizando TODOS los archivos realmente bloqueados
     #[cfg(windows)]
     {
         let mut locked_files: Vec<String> = Vec::new();
@@ -133,7 +165,6 @@ pub fn find_locking_processes(paths: &[&Path]) -> Vec<LockingProcess> {
             }
         }
 
-        // Registrar todos los archivos bloqueados primero, más una muestra general por si hay lecturas compartidas
         let mut candidate_files = locked_files;
         candidate_files.extend(sample_files);
 
@@ -260,14 +291,58 @@ fn query_restart_manager(files: &[String], self_pid: u32) -> Vec<LockingProcess>
     result
 }
 
-/// Cierra los procesos autorizados por el usuario y espera hasta que Windows libere sus handles.
-pub fn terminate_processes(pids: &[u32]) -> Result<usize, String> {
+/// Captura los datos de lanzamiento (exe, args, cwd) de los procesos que se van a cerrar,
+/// los termina y espera a que Windows libere sus handles.
+/// Devuelve la lista de procesos cerrados elegibles para reabrirse automáticamente al finalizar.
+pub fn terminate_processes(pids: &[u32]) -> Result<Vec<ClosedProcessInfo>, String> {
     if pids.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     let self_pid = std::process::id();
-    let mut killed = 0usize;
+
+    // 1. Capturar información de cada proceso ANTES de terminarlo para poder reabrirlo luego
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new()
+            .with_exe(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always)
+            .with_cwd(UpdateKind::Always),
+    );
+
+    let mut snapshots: HashMap<u32, ClosedProcessInfo> = HashMap::new();
+    for &pid in pids {
+        if pid == self_pid || pid <= 4 {
+            continue;
+        }
+        if let Some(p) = sys.process(Pid::from_u32(pid)) {
+            if let Some(exe) = p.exe() {
+                let name = p.name().to_string_lossy().to_string();
+                let cmd_vec: Vec<String> = p
+                    .cmd()
+                    .iter()
+                    .skip(1) // saltar argv[0] (el propio ejecutable)
+                    .map(|s| s.to_string_lossy().to_string())
+                    .collect();
+                if !should_skip_relaunch(&name, &cmd_vec) {
+                    snapshots.insert(
+                        pid,
+                        ClosedProcessInfo {
+                            name,
+                            exe_path: exe.to_path_buf(),
+                            args: cmd_vec,
+                            cwd: p.cwd().map(|c| c.to_path_buf()),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Terminar los procesos
+    let mut closed = Vec::new();
 
     #[cfg(windows)]
     {
@@ -285,9 +360,10 @@ pub fn terminate_processes(pids: &[u32]) -> Result<usize, String> {
                 let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
                 if !handle.is_null() {
                     if TerminateProcess(handle, 1) != 0 {
-                        killed += 1;
-                        // Esperar hasta 2 segundos a que el proceso termine realmente y libere archivos
                         WaitForSingleObject(handle, 2000);
+                        if let Some(info) = snapshots.remove(&pid) {
+                            closed.push(info);
+                        }
                     }
                     CloseHandle(handle);
                 }
@@ -297,20 +373,73 @@ pub fn terminate_processes(pids: &[u32]) -> Result<usize, String> {
 
     #[cfg(not(windows))]
     {
-        let mut sys = System::new();
-        sys.refresh_processes(ProcessesToUpdate::All, true);
         for &pid in pids {
             if pid == self_pid {
                 continue;
             }
             if let Some(proc_info) = sys.process(Pid::from_u32(pid)) {
                 if proc_info.kill() {
-                    killed += 1;
+                    if let Some(info) = snapshots.remove(&pid) {
+                        closed.push(info);
+                    }
                 }
             }
         }
     }
 
     std::thread::sleep(std::time::Duration::from_millis(400));
-    Ok(killed)
+    Ok(closed)
+}
+
+/// Reabre automáticamente los procesos cerrados durante la operación que NO se hayan
+/// reiniciado solos (por ejemplo servicios de Windows o apps con watchdog).
+pub fn relaunch_closed_processes(closed: &[ClosedProcessInfo]) -> usize {
+    if closed.is_empty() {
+        return 0;
+    }
+
+    // Consultar qué ejecutables ya están corriendo nuevamente para no duplicarlos
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::new().with_exe(UpdateKind::Always),
+    );
+
+    let running_exes: HashSet<String> = sys
+        .processes()
+        .values()
+        .filter_map(|p| p.exe())
+        .map(|p| p.to_string_lossy().to_ascii_lowercase())
+        .collect();
+
+    let mut launched_exes: HashSet<String> = HashSet::new();
+    let mut relaunched = 0usize;
+
+    for info in closed {
+        let key = info.exe_path.to_string_lossy().to_ascii_lowercase();
+        if running_exes.contains(&key) || launched_exes.contains(&key) {
+            continue;
+        }
+        if !info.exe_path.exists() {
+            continue;
+        }
+
+        let mut cmd = Command::new(&info.exe_path);
+        if !info.args.is_empty() {
+            cmd.args(&info.args);
+        }
+        if let Some(ref cwd) = info.cwd {
+            if cwd.exists() {
+                cmd.current_dir(cwd);
+            }
+        }
+
+        if cmd.spawn().is_ok() {
+            launched_exes.insert(key);
+            relaunched += 1;
+        }
+    }
+
+    relaunched
 }
