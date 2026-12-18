@@ -106,9 +106,9 @@
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2.5">
           <span class="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse"></span>
-          <span class="text-sm font-semibold text-white">Enlaces programados para el próximo reinicio</span>
+          <span class="text-sm font-semibold text-white">Enlaces pendientes (Reinicio / Modo Seguro)</span>
         </div>
-        <span class="text-[11px] text-cyan-300">Se aplicarán automáticamente al arrancar Windows antes de iniciar sesión (sincronización delta rápida)</span>
+        <span class="text-[11px] text-cyan-300">Las tareas de Modo Seguro se guardan en <code class="font-mono">pending_safe.json</code> y se ejecutan en consola al abrir la app en Modo Seguro</span>
       </div>
       <div id="pendingJobsList" class="space-y-2"></div>
     </div>
@@ -196,8 +196,12 @@
               class="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white font-semibold text-sm shadow-lg shadow-indigo-600/25 transition disabled:opacity-50 disabled:cursor-not-allowed">
               Verificar procesos y crear enlace
             </button>
+            <button id="createSafeBtn" onclick="scheduleSafeDirectFlow()"
+              class="w-full py-2.5 px-4 rounded-xl bg-slate-800/90 hover:bg-slate-700 border border-emerald-500/40 text-emerald-300 font-medium text-xs transition disabled:opacity-50 disabled:cursor-not-allowed">
+              Guardar para Modo Seguro (pending_safe.json)
+            </button>
             <p class="text-[11px] text-slate-400 text-center">
-              Se comprobarán programas en uso antes de mover nada. Con reversión automática si ocurre un error.
+              Usa Modo Seguro para carpetas bloqueadas por drivers (como NVIDIA): al abrir la app en Modo Seguro se ejecutará en consola.
             </p>
           </div>
         </div>
@@ -417,12 +421,15 @@
         </div>
       </div>
 
-      <div id="progressRebootActions" class="hidden flex-col sm:flex-row justify-end gap-2.5 pt-2 border-t border-slate-800">
-        <button onclick="discardRebootCandidate()" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition">
+      <div id="progressRebootActions" class="hidden flex-col sm:flex-row flex-wrap justify-end gap-2 pt-2 border-t border-slate-800">
+        <button onclick="discardRebootCandidate()" class="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition">
           Cancelar y limpiar copia
         </button>
-        <button onclick="scheduleRebootCandidate()" class="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-600 to-emerald-600 hover:from-cyan-500 hover:to-emerald-500 text-xs font-semibold text-white shadow-lg transition">
-          Aplicar en el próximo reinicio
+        <button onclick="scheduleRebootCandidate()" class="px-3.5 py-2 rounded-xl bg-cyan-600 hover:bg-cyan-500 text-xs font-semibold text-white shadow-lg transition">
+          Aplicar al reiniciar (Normal)
+        </button>
+        <button onclick="scheduleSafeCandidate()" class="px-3.5 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-xs font-semibold text-white shadow-lg transition">
+          Guardar para Modo Seguro (Consola)
         </button>
       </div>
 
@@ -1353,26 +1360,39 @@
         }
       }
 
-      const jobs = data.jobs || [];
-      if (jobs.length === 0) {
+      const jobs = (data.jobs || []).map(j => ({ ...j, safe_mode: false }));
+      const safeJobs = (data.safe_jobs || []).map(j => ({ ...j, safe_mode: true }));
+      const allJobs = [...safeJobs, ...jobs];
+
+      if (allJobs.length === 0) {
         banner.classList.add('hidden');
         list.innerHTML = '';
         return;
       }
 
       banner.classList.remove('hidden');
-      list.innerHTML = jobs.map(j => `
+      list.innerHTML = allJobs.map(j => {
+        const badge = j.safe_mode
+          ? `<span class="px-2 py-0.5 rounded-md bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-[10px] font-semibold">Modo Seguro · pending_safe.json</span>`
+          : `<span class="px-2 py-0.5 rounded-md bg-cyan-500/20 border border-cyan-500/40 text-cyan-300 text-[10px] font-semibold">Reinicio normal</span>`;
+        const sizeLabel = j.total_bytes > 0 ? ` · ${formatBytes(j.total_bytes)} pre-copiados` : ' · se copiará en Modo Seguro';
+        return `
         <div class="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-slate-900/80 border border-slate-800 text-xs">
-          <div class="min-w-0 space-y-0.5">
-            <div class="font-semibold text-white">${escapeHtml(j.name)} <span class="font-mono text-cyan-300">/${j.link_type}</span> · ${formatBytes(j.total_bytes)} pre-copiados</div>
+          <div class="min-w-0 space-y-1">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-semibold text-white">${escapeHtml(j.name)} <span class="font-mono text-cyan-300">/${j.link_type}</span>${sizeLabel}</span>
+              ${badge}
+            </div>
             <div class="font-mono text-[11px] text-slate-400 truncate">${escapeHtml(j.source_path)} → ${escapeHtml(j.target_path)}</div>
+            ${j.safe_mode ? '<div class="text-[11px] text-emerald-300/90">Reinicia en Modo Seguro y haz doble clic en mklink-manager.exe para ejecutarla en consola.</div>' : ''}
           </div>
-          <button onclick="cancelPendingJob('${j.id}')"
+          <button onclick="cancelPendingJob('${j.id}', ${j.safe_mode ? 'true' : 'false'})"
             class="px-3 py-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-white text-xs font-medium transition shrink-0">
             Cancelar y limpiar
           </button>
         </div>
-      `).join('');
+      `;
+      }).join('');
     }
 
     async function scheduleRebootCandidate() {
@@ -1380,15 +1400,56 @@
       const res = await fetch('/api/pending/schedule', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(currentRebootCandidate)
+        body: JSON.stringify({ ...currentRebootCandidate, safe_mode: false })
       });
       if (res.ok) {
-        showToast('Enlace programado para el próximo arranque de Windows (antes de iniciar sesión). Ya puedes reiniciar cuando quieras.', 'success');
+        showToast('Enlace programado para el próximo arranque normal de Windows.', 'success');
       } else {
         const data = await res.json().catch(() => ({}));
         showToast(data.error || 'No se pudo programar la tarea al reiniciar.', 'error');
       }
       closeProgressModal();
+    }
+
+    async function scheduleSafeCandidate() {
+      if (!currentRebootCandidate) return;
+      const res = await fetch('/api/pending/schedule-safe', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...currentRebootCandidate, safe_mode: true })
+      });
+      if (res.ok) {
+        showToast('Guardado en pending_safe.json. Entra a Modo Seguro y abre mklink-manager.exe para completarlo en consola.', 'success');
+      } else {
+        const data = await res.json().catch(() => ({}));
+        showToast(data.error || 'No se pudo guardar pending_safe.json.', 'error');
+      }
+      closeProgressModal();
+    }
+
+    async function scheduleSafeDirectFlow() {
+      const source_path = document.getElementById('sourcePathInput').value.trim();
+      const link_type = document.getElementById('linkTypeSelect').value;
+      if (!source_path || !selectedDrive) {
+        showToast('Selecciona primero la carpeta/archivo origen y la unidad destino.', 'error');
+        return;
+      }
+      const res = await fetch('/api/pending/schedule-safe-direct', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source_path,
+          target_drive: selectedDrive,
+          link_type
+        })
+      });
+      if (res.ok) {
+        showToast('Guardado en pending_safe.json (sin modificar Windows). Entra a Modo Seguro y haz doble clic en mklink-manager.exe.', 'success');
+        refreshAll();
+      } else {
+        const data = await res.json().catch(() => ({}));
+        showToast(data.error || 'No se pudo crear la tarea para Modo Seguro.', 'error');
+      }
     }
 
     async function discardRebootCandidate() {
@@ -1406,11 +1467,11 @@
       closeProgressModal();
     }
 
-    async function cancelPendingJob(job_id) {
+    async function cancelPendingJob(job_id, safe_mode = false) {
       await fetch('/api/pending/cancel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ job_id })
+        body: JSON.stringify({ job_id, safe_mode })
       });
       showToast('Tarea pendiente cancelada y copia eliminada.', 'info');
       refreshAll();

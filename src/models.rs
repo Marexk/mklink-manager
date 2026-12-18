@@ -106,7 +106,8 @@ pub struct LockingProcess {
     pub is_critical: bool,
 }
 
-/// Datos de una tarea lista para aplicarse en el próximo reinicio (RunOnce) cuando hubo archivos bloqueados.
+/// Datos de una tarea pendiente para aplicarse al reiniciar (`pending_jobs.json`)
+/// o manualmente en Modo Seguro mediante consola (`pending_safe.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingJob {
     pub id: String,
@@ -120,9 +121,11 @@ pub struct PendingJob {
     pub total_bytes: u64,
     pub total_files: u64,
     pub created_at: String,
+    #[serde(default)]
+    pub safe_mode: bool,
 }
 
-/// Reporte generado tras ejecutar `--apply-pending` al reiniciar Windows.
+/// Reporte generado tras ejecutar tareas pendientes al reiniciar o en Modo Seguro.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingReport {
     pub executed_at: String,
@@ -146,7 +149,7 @@ pub struct ProgressEvent {
     pub speed_bps: u64,
     pub finished: bool,
     pub error: Option<String>,
-    /// Si es `true`, la copia principal ya se realizó en destino y se ofrece finalizar al reiniciar.
+    /// Si es `true`, la copia principal ya se realizó en destino y se ofrece finalizar al reiniciar o en Modo Seguro.
     #[serde(default)]
     pub needs_reboot: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -186,6 +189,13 @@ pub struct CreateLinkRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct ScheduleSafeDirectRequest {
+    pub source_path: String,
+    pub target_drive: String,
+    pub link_type: LinkType,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct UndoLinkRequest {
     pub drive: String,
     pub entry_id: String,
@@ -212,11 +222,14 @@ pub struct DiscardCandidateRequest {
 #[derive(Debug, Deserialize)]
 pub struct CancelPendingRequest {
     pub job_id: String,
+    #[serde(default)]
+    pub safe_mode: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub struct PendingStateResponse {
     pub jobs: Vec<PendingJob>,
+    pub safe_jobs: Vec<PendingJob>,
     pub last_report: Option<PendingReport>,
 }
 

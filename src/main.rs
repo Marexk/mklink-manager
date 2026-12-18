@@ -24,7 +24,7 @@ use models::{
     ApiError, CancelPendingRequest, CheckProcessesRequest, CheckProcessesResponse,
     CreateLinkRequest, DiscardCandidateRequest, JobStartedResponse, OpenExplorerRequest,
     PendingJob, PendingStateResponse, PickRequest, PickResponse, ProgressEvent,
-    RestoreLinksRequest, SystemInfoResponse, UndoLinkRequest,
+    RestoreLinksRequest, ScheduleSafeDirectRequest, SystemInfoResponse, UndoLinkRequest,
 };
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
@@ -85,9 +85,15 @@ fn portable_webview_data_dir() -> PathBuf {
 }
 
 fn main() {
-    // 0. Modo silencioso al arrancar Windows (RunOnce): ejecuta tareas pendientes SIN abrir WebView2 ni GPU
+    // 0. Modo silencioso al arrancar Windows (ONSTART): ejecuta pending_jobs.json SIN abrir WebView2 ni GPU
     if std::env::args().any(|arg| arg == "--apply-pending") {
         pending::execute_pending_jobs_headless();
+        return;
+    }
+
+    // 0b. Modo consola interactivo: automático en Modo Seguro de Windows o mediante --console
+    if std::env::args().any(|arg| arg == "--console") || pending::is_safe_mode() {
+        pending::run_console_mode(None);
         return;
     }
 
@@ -124,6 +130,8 @@ fn main() {
                 .route("/api/events", get(api_sse_events))
                 .route("/api/pending", get(api_list_pending))
                 .route("/api/pending/schedule", post(api_schedule_pending))
+                .route("/api/pending/schedule-safe", post(api_schedule_safe))
+                .route("/api/pending/schedule-safe-direct", post(api_schedule_safe_direct))
                 .route("/api/pending/cancel", post(api_cancel_pending))
                 .route("/api/pending/discard", post(api_discard_candidate))
                 .route("/api/analyze/start", post(api_analyze_start))
@@ -167,12 +175,19 @@ fn main() {
         .expect("No se pudo crear la ventana principal");
 
     let mut web_context = WebContext::new(Some(webview_data_dir));
-    let _webview = WebViewBuilder::new_with_web_context(&mut web_context)
+    let _webview = match WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&url)
         .with_background_color((11, 17, 32, 255))
         .with_devtools(cfg!(debug_assertions))
         .build(&window)
-        .expect("No se pudo inicializar WebView2. Asegúrate de tener Microsoft Edge WebView2 Runtime instalado.");
+    {
+        Ok(wv) => wv,
+        Err(_) => {
+            drop(window);
+            pending::run_console_mode(Some("WebView2 no disponible en este entorno"));
+            return;
+        }
+    };
 
     // 3. Bucle de eventos nativo
     event_loop.run(move |event, _, control_flow| {
@@ -357,11 +372,13 @@ async fn api_sse_events(
 async fn api_list_pending() -> Json<PendingStateResponse> {
     let resp = tokio::task::spawn_blocking(|| PendingStateResponse {
         jobs: pending::load_pending_jobs(),
+        safe_jobs: pending::load_safe_jobs(),
         last_report: pending::load_and_clear_report(),
     })
     .await
     .unwrap_or(PendingStateResponse {
         jobs: Vec::new(),
+        safe_jobs: Vec::new(),
         last_report: None,
     });
     Json(resp)
@@ -387,10 +404,60 @@ async fn api_schedule_pending(
     }
 }
 
+async fn api_schedule_safe(
+    Json(job): Json<PendingJob>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let res = tokio::task::spawn_blocking(move || pending::schedule_safe_job(job))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiError {
+                    error: e.to_string(),
+                }),
+            )
+        })?;
+
+    match res {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(err) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: err }))),
+    }
+}
+
+async fn api_schedule_safe_direct(
+    Json(req): Json<ScheduleSafeDirectRequest>,
+) -> Result<Json<PendingJob>, (StatusCode, Json<ApiError>)> {
+    if req.source_path.trim().is_empty() || req.target_drive.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: "Debes indicar la ruta origen y la unidad destino.".to_string(),
+            }),
+        ));
+    }
+    let res = tokio::task::spawn_blocking(move || {
+        pending::schedule_safe_direct(&req.source_path, &req.target_drive, req.link_type)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiError {
+                error: e.to_string(),
+            }),
+        )
+    })?;
+
+    match res {
+        Ok(job) => Ok(Json(job)),
+        Err(err) => Err((StatusCode::BAD_REQUEST, Json(ApiError { error: err }))),
+    }
+}
+
 async fn api_cancel_pending(
     Json(req): Json<CancelPendingRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
-    let res = tokio::task::spawn_blocking(move || pending::cancel_pending_job(&req.job_id))
+    let res = tokio::task::spawn_blocking(move || pending::cancel_pending_job(&req.job_id, req.safe_mode))
         .await
         .map_err(|e| {
             (

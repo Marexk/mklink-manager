@@ -517,6 +517,7 @@ pub fn execute_create_link(
             total_bytes,
             total_files,
             created_at: chrono::Utc::now().to_rfc3339(),
+            safe_mode: false,
         };
 
         // Si hubo archivos bloqueados durante la copia, ofrecer finalizar en el próximo reinicio

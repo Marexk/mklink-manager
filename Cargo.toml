@@ -2,7 +2,7 @@
 name = "mklink-manager"
 version = "1.0.0"
 edition = "2021"
-description = "Gestor portable en Rust con WebView2 nativo para crear, deshacer y restaurar enlaces simbólicos (/D), enlaces duros (/H) y uniones de directorios (/J) en Windows con manifest por unidad y analizador de espacio con treemap paralelo."
+description = "Gestor portable en Rust con WebView2 nativo y modo consola para Modo Seguro para crear, deshacer y restaurar enlaces simbólicos (/D), enlaces duros (/H) y uniones de directorios (/J) en Windows con manifest por unidad y analizador de espacio con treemap paralelo."
 
 [dependencies]
 axum = "0.7"
@@ -25,8 +25,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_RestartManager",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

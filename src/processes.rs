@@ -15,6 +15,15 @@ const CRITICAL_PROCESSES: &[&str] = &[
     "services.exe",
     "dwm.exe",
     "fontdrvhost.exe",
+    "explorer.exe",
+    "sihost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "searchhost.exe",
+    "logonui.exe",
+    "applicationframehost.exe",
+    "textinputhost.exe",
+    "ctfmon.exe",
 ];
 
 /// Procesos auxiliares administrados por Windows que no deben relanzarse manualmente.
