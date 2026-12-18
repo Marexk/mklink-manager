@@ -1,4 +1,4 @@
-use crate::drives::{extract_drive_letter, get_free_space};
+use crate::drives::{extract_drive_letter, get_free_space, is_elevated};
 use crate::manifest::{
     is_reparse_point, mklink_root_dir, normalize_drive, read_manifest, remove_entry,
     resolve_unique_target, upsert_entry,
@@ -20,6 +20,18 @@ use std::os::windows::process::CommandExt;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const COPY_BUF_SIZE: usize = 256 * 1024; // 256 KB
+
+/// Detecta rutas protegidas del sistema en C: que requieren permisos de Administrador.
+fn is_protected_system_path(path: &str) -> bool {
+    let lower = path.trim().replace('/', "\\").to_ascii_lowercase();
+    let protected = [
+        "c:\\windows",
+        "c:\\program files",
+        "c:\\program files (x86)",
+        "c:\\programdata",
+    ];
+    protected.iter().any(|prefix| lower == *prefix || lower.starts_with(&format!("{}\\", prefix)))
+}
 
 fn emit(tx: &broadcast::Sender<ProgressEvent>, ev: ProgressEvent) {
     let _ = tx.send(ev);
@@ -244,6 +256,16 @@ pub fn execute_create_link(
     let run = || -> Result<LinkEntry, String> {
         let source = PathBuf::from(source_path_str.trim());
         let drive = normalize_drive(&target_drive);
+
+        if link_type == LinkType::D && !is_elevated() {
+            return Err("El modo Enlace simbólico (/D) requiere ejecutar MkLink Manager como Administrador.".to_string());
+        }
+        if drive.eq_ignore_ascii_case("C:") && !is_elevated() {
+            return Err("Mover archivos hacia la unidad C: (C:\\mklink) requiere ejecutar MkLink Manager como Administrador.".to_string());
+        }
+        if is_protected_system_path(&source_path_str) && !is_elevated() {
+            return Err("La ruta origen está en una carpeta protegida del sistema en C:. Ejecuta MkLink Manager como Administrador para moverla.".to_string());
+        }
 
         if !source.exists() {
             return Err(format!("La ruta origen no existe: {}", source.display()));
@@ -511,6 +533,10 @@ pub fn execute_undo_link(
 
         let source = PathBuf::from(&entry.source_path);
         let target = PathBuf::from(&entry.target_path);
+
+        if is_protected_system_path(&entry.source_path) && !is_elevated() {
+            return Err("Restaurar archivos hacia una ruta protegida del sistema en C: requiere ejecutar MkLink Manager como Administrador.".to_string());
+        }
 
         if !target.exists() {
             return Err(format!(

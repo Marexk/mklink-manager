@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod analyzer;
 mod drives;
 mod fs_ops;
 mod manifest;
 mod models;
 mod processes;
 
+use analyzer::{AnalyzeViewResponse, FileNode, ScanProgressEvent};
 use axum::{
     extract::State,
     http::StatusCode,
@@ -22,10 +24,12 @@ use models::{
     JobStartedResponse, OpenExplorerRequest, PickRequest, PickResponse, ProgressEvent,
     RestoreLinksRequest, SystemInfoResponse, UndoLinkRequest,
 };
+use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use tao::{
     dpi::LogicalSize,
     event::{Event, WindowEvent},
@@ -43,6 +47,26 @@ const INDEX_HTML: &str = include_str!("../ui/index.html");
 #[derive(Clone)]
 struct AppState {
     progress_tx: Arc<broadcast::Sender<ProgressEvent>>,
+    scan_tx: Arc<broadcast::Sender<ScanProgressEvent>>,
+    last_scan: Arc<RwLock<Option<Arc<FileNode>>>>,
+    scan_cancel: Arc<Mutex<Arc<AtomicBool>>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnalyzeStartRequest {
+    path: String,
+}
+
+#[derive(Debug, Serialize)]
+struct AnalyzeStartResponse {
+    scan_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnalyzeViewRequest {
+    path: Option<String>,
+    width: f64,
+    height: f64,
 }
 
 /// Devuelve la carpeta portable `.webview2` dentro de la misma raíz del ejecutable.
@@ -70,8 +94,12 @@ fn main() {
 
         rt.block_on(async move {
             let (progress_tx, _) = broadcast::channel::<ProgressEvent>(256);
+            let (scan_tx, _) = broadcast::channel::<ScanProgressEvent>(256);
             let state = AppState {
                 progress_tx: Arc::new(progress_tx),
+                scan_tx: Arc::new(scan_tx),
+                last_scan: Arc::new(RwLock::new(None)),
+                scan_cancel: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
             };
 
             let app = Router::new()
@@ -86,6 +114,10 @@ fn main() {
                 .route("/api/restore", post(api_restore_links))
                 .route("/api/open-explorer", post(api_open_explorer))
                 .route("/api/events", get(api_sse_events))
+                .route("/api/analyze/start", post(api_analyze_start))
+                .route("/api/analyze/cancel", post(api_analyze_cancel))
+                .route("/api/analyze/view", post(api_analyze_view))
+                .route("/api/analyze/events", get(api_analyze_sse_events))
                 .with_state(state);
 
             let listener = TcpListener::bind("127.0.0.1:0")
@@ -112,8 +144,8 @@ fn main() {
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
         .with_title("MkLink Manager — Gestor Portable de Enlaces")
-        .with_inner_size(LogicalSize::new(1180.0, 780.0))
-        .with_min_inner_size(LogicalSize::new(860.0, 620.0))
+        .with_inner_size(LogicalSize::new(1220.0, 800.0))
+        .with_min_inner_size(LogicalSize::new(900.0, 640.0))
         .build(&event_loop)
         .expect("No se pudo crear la ventana principal");
 
@@ -295,6 +327,106 @@ async fn api_sse_events(
     let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
         Ok(progress) => {
             let json = serde_json::to_string(&progress).unwrap_or_default();
+            Some(Ok(SseEvent::default().data(json)))
+        }
+        Err(_) => None,
+    });
+
+    Sse::new(stream).keep_alive(KeepAlive::default())
+}
+
+// --- Endpoints del Analizador de Espacio (Escaneo Paralelo + Squarified Treemap) ---
+
+async fn api_analyze_start(
+    State(state): State<AppState>,
+    Json(req): Json<AnalyzeStartRequest>,
+) -> Result<Json<AnalyzeStartResponse>, (StatusCode, Json<ApiError>)> {
+    let path = req.path.trim().to_string();
+    if path.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiError {
+                error: "Debes indicar una unidad o carpeta para analizar.".to_string(),
+            }),
+        ));
+    }
+
+    // Cancelar cualquier escaneo anterior en curso y crear una nueva bandera de cancelación
+    let new_cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = state.scan_cancel.lock() {
+        guard.store(true, Ordering::Relaxed);
+        *guard = new_cancel.clone();
+    }
+
+    let scan_id = uuid::Uuid::new_v4().to_string();
+    let scan_id_clone = scan_id.clone();
+    let tx = (*state.scan_tx).clone();
+    let last_scan = state.last_scan.clone();
+
+    tokio::task::spawn_blocking(move || {
+        match analyzer::run_parallel_scan(scan_id_clone.clone(), path.clone(), new_cancel, tx.clone()) {
+            Ok(tree) => {
+                if let Ok(mut guard) = last_scan.write() {
+                    *guard = Some(Arc::new(tree));
+                }
+            }
+            Err(err) => {
+                let _ = tx.send(ScanProgressEvent {
+                    scan_id: scan_id_clone,
+                    root_path: path,
+                    files_scanned: 0,
+                    dirs_scanned: 0,
+                    bytes_scanned: 0,
+                    current_path: String::new(),
+                    elapsed_ms: 0,
+                    finished: true,
+                    cancelled: false,
+                    error: Some(err),
+                });
+            }
+        }
+    });
+
+    Ok(Json(AnalyzeStartResponse { scan_id }))
+}
+
+async fn api_analyze_cancel(State(state): State<AppState>) -> StatusCode {
+    if let Ok(guard) = state.scan_cancel.lock() {
+        guard.store(true, Ordering::Relaxed);
+    }
+    StatusCode::NO_CONTENT
+}
+
+async fn api_analyze_view(
+    State(state): State<AppState>,
+    Json(req): Json<AnalyzeViewRequest>,
+) -> Result<Json<AnalyzeViewResponse>, (StatusCode, Json<ApiError>)> {
+    let tree_opt = state
+        .last_scan
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+
+    let Some(root) = tree_opt else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ApiError {
+                error: "Aún no hay ningún escaneo completado.".to_string(),
+            }),
+        ));
+    };
+
+    let view = analyzer::build_view(&root, req.path.as_deref(), req.width, req.height);
+    Ok(Json(view))
+}
+
+async fn api_analyze_sse_events(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    let rx = state.scan_tx.subscribe();
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(ev) => {
+            let json = serde_json::to_string(&ev).unwrap_or_default();
             Some(Ok(SseEvent::default().data(json)))
         }
         Err(_) => None,

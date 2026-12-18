@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MkLink Manager — Gestor de Enlaces para Windows</title>
+  <title>MkLink Manager — Gestor de Enlaces y Analizador de Espacio</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script>
     tailwind.config = {
@@ -64,7 +64,7 @@
         </div>
         <div>
           <h1 class="text-lg font-bold tracking-tight text-white">MkLink Manager</h1>
-          <p class="text-xs text-slate-400">Uniones (/J), Symlinks (/D) y Enlaces duros (/H) con manifest por unidad</p>
+          <p class="text-xs text-slate-400">Uniones (/J), Symlinks (/D), Enlaces duros (/H) y Analizador Treemap</p>
         </div>
       </div>
 
@@ -72,19 +72,25 @@
         <span id="adminBadge" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-slate-800 text-slate-300 border border-slate-700">
           <span class="w-2 h-2 rounded-full bg-slate-500"></span> Verificando permisos...
         </span>
-        <button onclick="refreshAll()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition flex items-center gap-1.5">
+        <button onclick="refreshAll()" title="Reescanear unidades de almacenamiento y manifests mklink.json" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition flex items-center gap-1.5">
           <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
           </svg>
-          Actualizar
+          Actualizar unidades
         </button>
       </div>
     </div>
 
     <!-- Pestañas -->
-    <div class="max-w-6xl mx-auto px-6 flex gap-2 border-t border-slate-800/60">
+    <div class="max-w-6xl mx-auto px-6 flex flex-wrap gap-2 border-t border-slate-800/60">
       <button id="tab-btn-create" onclick="switchTab('create')" class="tab-btn px-4 py-3 text-sm font-medium border-b-2 border-indigo-500 text-white transition">
         Crear enlace
+      </button>
+      <button id="tab-btn-analyze" onclick="switchTab('analyze')" class="tab-btn px-4 py-3 text-sm font-medium border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition flex items-center gap-1.5">
+        <svg class="w-4 h-4 text-cyan-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4 5a1 1 0 011-1h6a1 1 0 011 1v6a1 1 0 01-1 1H5a1 1 0 01-1-1V5zM14 5a1 1 0 011-1h4a1 1 0 011 1v10a1 1 0 01-1 1h-4a1 1 0 01-1-1V5zM4 15a1 1 0 011-1h6a1 1 0 011 1v4a1 1 0 01-1 1H5a1 1 0 01-1-1v-4z" />
+        </svg>
+        Analizador de espacio
       </button>
       <button id="tab-btn-manage" onclick="switchTab('manage')" class="tab-btn px-4 py-3 text-sm font-medium border-b-2 border-transparent text-slate-400 hover:text-slate-200 transition flex items-center gap-2">
         Enlaces y deshacer
@@ -127,7 +133,7 @@
             <select id="linkTypeSelect" onchange="updatePreview()"
               class="w-full bg-slate-900/90 border border-slate-700 focus:border-indigo-500 rounded-xl px-4 py-2.5 text-sm text-white outline-none">
               <option value="J" selected>/J — Unión de directorios (Directory Junction) [Por defecto]</option>
-              <option value="D">/D — Enlace simbólico de directorio (Directory Symlink)</option>
+              <option id="linkTypeOptionD" value="D">/D — Enlace simbólico de directorio (Directory Symlink)</option>
               <option value="H">/H — Enlace duro de archivo (Hard Link — mismo volumen NTFS)</option>
             </select>
             <p id="linkTypeHint" class="text-xs text-slate-400">
@@ -135,11 +141,11 @@
             </p>
           </div>
 
-          <!-- Selector visual de unidad destino -->
+          <!-- Selector visual de unidad destino + botón Analizar -->
           <div class="space-y-3">
             <div>
               <h3 class="text-sm font-medium text-slate-200">3. Unidad de almacenamiento destino</h3>
-              <p class="text-xs text-slate-400">Se creará automáticamente <code class="text-indigo-300">X:\mklink\&lt;Nombre&gt;</code> y su manifest <code class="text-indigo-300">X:\mklink\mklink.json</code>.</p>
+              <p class="text-xs text-slate-400">Elige dónde guardar <code class="text-indigo-300">X:\mklink\&lt;Nombre&gt;</code> o pulsa <span class="text-cyan-300 font-medium">Analizar</span> en cualquier disco para localizar carpetas pesadas con el mapa de árbol.</p>
             </div>
             <div id="drivesGrid" class="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div class="text-xs text-slate-400 col-span-full py-4">Cargando unidades...</div>
@@ -176,6 +182,7 @@
           </div>
 
           <div class="space-y-3">
+            <div id="adminWarningBox" class="hidden p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-xs text-amber-200"></div>
             <button id="createBtn" onclick="startCreateFlow()"
               class="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white font-semibold text-sm shadow-lg shadow-indigo-600/25 transition disabled:opacity-50 disabled:cursor-not-allowed">
               Verificar procesos y crear enlace
@@ -188,7 +195,108 @@
       </div>
     </section>
 
-    <!-- ==================== TAB 2: ENLACES ACTIVOS Y DESHACER ==================== -->
+    <!-- ==================== TAB 2: ANALIZADOR DE ESPACIO (TREEMAP) ==================== -->
+    <section id="tab-analyze" class="hidden space-y-5">
+      <!-- Barra de selección de unidad/carpeta a analizar -->
+      <div class="glass rounded-2xl p-5 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 class="text-base font-semibold text-white">Analizador paralelo de espacio y mapa de árbol</h2>
+          <p class="text-xs text-slate-400 mt-0.5">Escaneo multihilo en Rust que omite enlaces simbólicos/uniones para no duplicar tamaño. Haz clic en cualquier bloque del treemap para explorar.</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <div id="analyzeDrivePills" class="flex flex-wrap gap-1.5"></div>
+          <button onclick="pickAndAnalyzeFolder()" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-medium text-white transition">
+            Analizar carpeta...
+          </button>
+          <button id="cancelScanBtn" onclick="cancelScan()" class="hidden px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-xs font-medium text-white transition">
+            Cancelar escaneo
+          </button>
+        </div>
+      </div>
+
+      <!-- Progreso del escaneo paralelo -->
+      <div id="scanProgressBox" class="hidden glass rounded-2xl p-5 space-y-3 border border-cyan-500/30">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2.5">
+            <span class="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-ping"></span>
+            <span id="scanProgressTitle" class="text-sm font-semibold text-white">Escaneando en paralelo...</span>
+          </div>
+          <span id="scanElapsed" class="text-xs font-mono text-cyan-300">0.0 s</span>
+        </div>
+        <div class="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden">
+          <div class="h-full w-full bg-gradient-to-r from-indigo-500 via-cyan-400 to-emerald-400 progress-stripe"></div>
+        </div>
+        <div class="grid grid-cols-3 gap-3 text-center text-xs">
+          <div class="p-2 rounded-xl bg-slate-900/80 border border-slate-800">
+            <div class="text-[10px] uppercase text-slate-500">Espacio detectado</div>
+            <div id="scanBytesStat" class="font-mono font-semibold text-cyan-300 mt-0.5">0 B</div>
+          </div>
+          <div class="p-2 rounded-xl bg-slate-900/80 border border-slate-800">
+            <div class="text-[10px] uppercase text-slate-500">Archivos</div>
+            <div id="scanFilesStat" class="font-mono font-semibold text-slate-200 mt-0.5">0</div>
+          </div>
+          <div class="p-2 rounded-xl bg-slate-900/80 border border-slate-800">
+            <div class="text-[10px] uppercase text-slate-500">Carpetas</div>
+            <div id="scanDirsStat" class="font-mono font-semibold text-slate-200 mt-0.5">0</div>
+          </div>
+        </div>
+        <div id="scanCurrentPath" class="text-[11px] font-mono text-slate-400 truncate">—</div>
+      </div>
+
+      <!-- Estado vacío antes del primer análisis -->
+      <div id="analyzeEmptyState" class="glass rounded-2xl p-10 text-center space-y-2">
+        <p class="text-sm text-slate-300 font-medium">Selecciona una unidad arriba (o pulsa «Analizar» en cualquier disco) para generar el mapa de árbol.</p>
+        <p class="text-xs text-slate-500">Ideal para encontrar qué carpetas en C: están consumiendo más gigabytes y moverlas con MkLink en un clic.</p>
+      </div>
+
+      <!-- Resultados: Breadcrumbs + Treemap Canvas + Lista pesada + Extensiones -->
+      <div id="analyzeResultsBox" class="hidden space-y-5">
+        <!-- Breadcrumbs y acción directa -->
+        <div class="glass rounded-2xl px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div class="flex items-center gap-2 min-w-0 flex-wrap">
+            <button id="upLevelBtn" onclick="navigateUpLevel()" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 transition disabled:opacity-40" disabled>
+              ↑ Subir
+            </button>
+            <div id="breadcrumbsBar" class="flex flex-wrap items-center gap-1 text-xs font-mono text-slate-300"></div>
+          </div>
+          <div class="flex items-center gap-3 shrink-0">
+            <span id="currentFolderStats" class="text-xs text-slate-400 font-mono"></span>
+            <button id="moveCurrentFolderBtn" onclick="sendFolderToMkLink(currentAnalyzeView?.current_path)"
+              class="px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-xs font-semibold text-white transition shadow-md">
+              Mover esta carpeta con MkLink
+            </button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
+          <!-- Mapa de árbol (Squarified Treemap) -->
+          <div class="lg:col-span-2 glass rounded-2xl p-4 space-y-3 relative">
+            <div class="flex items-center justify-between text-xs text-slate-400 px-1">
+              <span>Mapa de árbol (Squarified Treemap) — Clic en una carpeta para acercar, clic derecho para subir</span>
+              <span id="treemapRectCount" class="font-mono text-slate-500"></span>
+            </div>
+            <div id="treemapWrapper" class="relative w-full h-[430px] rounded-xl overflow-hidden bg-slate-950 border border-slate-800">
+              <canvas id="treemapCanvas" class="w-full h-full block cursor-pointer"></canvas>
+              <div id="treemapTooltip" class="pointer-events-none hidden absolute z-20 max-w-xs px-3 py-2 rounded-xl bg-slate-900/95 border border-slate-700 shadow-2xl text-xs space-y-0.5"></div>
+            </div>
+
+            <!-- Leyenda de extensiones -->
+            <div class="pt-1">
+              <div class="text-[11px] font-medium text-slate-400 mb-2">Extensiones que más espacio ocupan aquí:</div>
+              <div id="extensionsLegend" class="flex flex-wrap gap-2"></div>
+            </div>
+          </div>
+
+          <!-- Lista de carpetas/archivos más pesados -->
+          <div class="glass rounded-2xl p-4 flex flex-col h-[535px]">
+            <h3 class="text-sm font-semibold text-white mb-3 px-1">Elementos más pesados</h3>
+            <div id="heavyListContainer" class="flex-1 overflow-y-auto space-y-2 pr-1"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: ENLACES ACTIVOS Y DESHACER ==================== -->
     <section id="tab-manage" class="hidden space-y-5">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -204,7 +312,7 @@
       <div id="linksContainer" class="space-y-3"></div>
     </section>
 
-    <!-- ==================== TAB 3: RESTAURAR EN WINDOWS NUEVO ==================== -->
+    <!-- ==================== TAB 4: RESTAURAR EN WINDOWS NUEVO ==================== -->
     <section id="tab-restore" class="hidden space-y-6">
       <div class="glass rounded-2xl p-6 space-y-5">
         <div class="flex flex-wrap items-start justify-between gap-4">
@@ -276,7 +384,6 @@
         <span id="progressPercent" class="text-sm font-bold text-cyan-400 font-mono">0%</span>
       </div>
 
-      <!-- Barra de progreso -->
       <div class="w-full h-3.5 bg-slate-800 rounded-full overflow-hidden border border-slate-700">
         <div id="progressBar" class="h-full bg-gradient-to-r from-indigo-500 via-cyan-400 to-emerald-400 progress-stripe transition-all duration-150" style="width: 0%"></div>
       </div>
@@ -313,11 +420,25 @@
   <div id="toast" class="fixed bottom-5 right-5 z-50 hidden max-w-md px-4 py-3 rounded-xl shadow-2xl text-sm font-medium border"></div>
 
   <script>
+    let isAdmin = false;
     let drives = [];
     let allLinks = [];
     let selectedDrive = null;
     let pendingAction = null;
     let activeJobId = null;
+
+    // Estado del analizador Treemap
+    let activeScanId = null;
+    let currentAnalyzeView = null;
+    let hoveredRectIndex = -1;
+
+    function escapeJs(str) {
+      return (str || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+    }
+
+    function escapeHtml(str) {
+      return (str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
 
     function formatBytes(bytes) {
       if (!bytes || bytes <= 0) return '0 B';
@@ -342,7 +463,7 @@
     }
 
     function switchTab(tab) {
-      ['create', 'manage', 'restore'].forEach(t => {
+      ['create', 'analyze', 'manage', 'restore'].forEach(t => {
         document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== tab);
         const btn = document.getElementById(`tab-btn-${t}`);
         if (t === tab) {
@@ -353,18 +474,38 @@
           btn.classList.add('border-transparent', 'text-slate-400');
         }
       });
+      if (tab === 'analyze' && currentAnalyzeView) {
+        requestAnimationFrame(() => loadAnalyzeView(currentAnalyzeView.current_path));
+      }
+    }
+
+    function isProtectedPath(path) {
+      const lower = (path || '').trim().replace(/\//g, '\\').toLowerCase();
+      return ['c:\\windows', 'c:\\program files', 'c:\\program files (x86)', 'c:\\programdata']
+        .some(prefix => lower === prefix || lower.startsWith(prefix + '\\'));
     }
 
     async function loadSystemInfo() {
       const res = await fetch('/api/system');
       const info = await res.json();
+      isAdmin = Boolean(info.is_admin);
       const badge = document.getElementById('adminBadge');
-      if (info.is_admin) {
+      const optD = document.getElementById('linkTypeOptionD');
+      const linkSelect = document.getElementById('linkTypeSelect');
+
+      if (isAdmin) {
         badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30';
         badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-400"></span> Administrador';
+        optD.disabled = false;
+        optD.textContent = '/D — Enlace simbólico de directorio (Directory Symlink)';
       } else {
         badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30';
         badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-400"></span> Usuario estándar (/J listo)';
+        optD.disabled = true;
+        optD.textContent = '/D — Enlace simbólico de directorio (Requiere Administrador)';
+        if (linkSelect.value === 'D') {
+          linkSelect.value = 'J';
+        }
       }
     }
 
@@ -372,13 +513,13 @@
       const res = await fetch('/api/drives');
       drives = await res.json();
 
-      if (!selectedDrive && drives.length > 0) {
-        // Preferir una unidad distinta de C: si existe
+      if ((!selectedDrive || (!isAdmin && selectedDrive === 'C:')) && drives.length > 0) {
         const nonC = drives.find(d => d.letter !== 'C:');
-        selectedDrive = nonC ? nonC.letter : drives[0].letter;
+        selectedDrive = nonC ? nonC.letter : (isAdmin ? drives[0].letter : null);
       }
 
       renderDrivesGrid();
+      renderAnalyzeDrivePills();
       populateDriveSelects();
       updatePreview();
     }
@@ -393,32 +534,52 @@
       grid.innerHTML = drives.map(d => {
         const used = Math.max(0, d.total_bytes - d.free_bytes);
         const pct = d.total_bytes > 0 ? Math.round((used / d.total_bytes) * 100) : 0;
-        const active = selectedDrive === d.letter;
+        const lockedC = !isAdmin && d.letter === 'C:';
+        const active = selectedDrive === d.letter && !lockedC;
         return `
-          <button type="button" onclick="selectDrive('${d.letter}')"
-            class="text-left p-4 rounded-xl border transition ${active
-              ? 'bg-indigo-600/20 border-indigo-400 ring-2 ring-indigo-500/30'
-              : 'bg-slate-900/70 border-slate-800 hover:border-slate-600'}">
+          <div ${lockedC ? 'title="Mover datos hacia C: requiere ejecutar como Administrador (sí puedes analizarla)"' : `onclick="selectDrive('${d.letter}')"`}
+            class="text-left p-4 rounded-xl border transition ${lockedC
+              ? 'bg-slate-900/50 border-slate-800/80'
+              : active
+                ? 'bg-indigo-600/20 border-indigo-400 ring-2 ring-indigo-500/30 cursor-pointer'
+                : 'bg-slate-900/70 border-slate-800 hover:border-slate-600 cursor-pointer'}">
             <div class="flex items-center justify-between mb-1.5">
               <div class="flex items-center gap-2">
                 <span class="text-base font-bold text-white">${d.letter}</span>
-                <span class="text-xs text-slate-300 truncate max-w-[120px]">${d.label}</span>
+                <span class="text-xs text-slate-300 truncate max-w-[100px]">${escapeHtml(d.label)}</span>
               </div>
-              <span class="text-[10px] px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 font-mono">${d.filesystem}</span>
+              ${lockedC
+                ? '<span class="text-[10px] px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-300 border border-amber-500/30 font-medium">Destino: Admin</span>'
+                : `<span class="text-[10px] px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 font-mono">${d.filesystem}</span>`}
             </div>
             <div class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden my-2">
               <div class="h-full ${pct > 85 ? 'bg-rose-500' : 'bg-cyan-400'}" style="width: ${pct}%"></div>
             </div>
-            <div class="flex items-center justify-between text-[11px] text-slate-400">
-              <span>${formatBytes(d.free_bytes)} libres de ${formatBytes(d.total_bytes)}</span>
-              ${d.has_manifest ? `<span class="text-indigo-300 font-medium">${d.manifest_count} enlaces</span>` : ''}
+            <div class="flex items-center justify-between gap-2 text-[11px] text-slate-400">
+              <span>${formatBytes(d.free_bytes)} libres / ${formatBytes(d.total_bytes)}</span>
+              <button type="button" onclick="event.stopPropagation(); openAnalyzerForPath('${d.letter}\\\\')"
+                class="px-2.5 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/30 text-[11px] font-medium transition shrink-0">
+                Analizar
+              </button>
             </div>
-          </button>
+            ${d.has_manifest ? `<div class="text-[10px] text-indigo-300 font-medium mt-1.5">${d.manifest_count} enlace(s) en manifest</div>` : ''}
+          </div>
         `;
       }).join('');
     }
 
+    function renderAnalyzeDrivePills() {
+      const box = document.getElementById('analyzeDrivePills');
+      box.innerHTML = drives.map(d => `
+        <button onclick="startAnalyze('${d.letter}\\\\')"
+          class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition">
+          Analizar ${d.letter}
+        </button>
+      `).join('');
+    }
+
     function selectDrive(letter) {
+      if (!isAdmin && letter === 'C:') return;
       selectedDrive = letter;
       renderDrivesGrid();
       updatePreview();
@@ -431,13 +592,13 @@
       const prevRestore = restore.value;
 
       filter.innerHTML = '<option value="ALL">Todas las unidades</option>' +
-        drives.map(d => `<option value="${d.letter}">${d.letter} (${d.label}) — ${d.manifest_count} enlaces</option>`).join('');
+        drives.map(d => `<option value="${d.letter}">${d.letter} (${escapeHtml(d.label)}) — ${d.manifest_count} enlaces</option>`).join('');
       if (prevFilter) filter.value = prevFilter;
 
       const withManifest = drives.filter(d => d.has_manifest);
       const listForRestore = withManifest.length > 0 ? withManifest : drives;
       restore.innerHTML = listForRestore.map(d =>
-        `<option value="${d.letter}">${d.letter} (${d.label}) — ${d.manifest_count} en manifest</option>`
+        `<option value="${d.letter}">${d.letter} (${escapeHtml(d.label)}) — ${d.manifest_count} en manifest</option>`
       ).join('');
       if (prevRestore && listForRestore.some(d => d.letter === prevRestore)) {
         restore.value = prevRestore;
@@ -484,21 +645,21 @@
           <div class="glass rounded-2xl p-5 flex flex-col md:flex-row md:items-center justify-between gap-4">
             <div class="space-y-1.5 min-w-0">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="font-semibold text-white text-sm">${e.name}</span>
+                <span class="font-semibold text-white text-sm">${escapeHtml(e.name)}</span>
                 <span class="px-2 py-0.5 rounded-md text-[11px] font-mono bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">/${e.link_type}</span>
                 ${statusBadge(item.status)}
                 <span class="text-xs text-slate-400">${formatBytes(e.size_bytes)} · ${e.file_count} archivos</span>
               </div>
-              <div class="text-xs font-mono text-slate-300 truncate" title="${e.source_path}">
-                <span class="text-slate-500">Origen:</span> ${e.source_path}
+              <div class="text-xs font-mono text-slate-300 truncate" title="${escapeHtml(e.source_path)}">
+                <span class="text-slate-500">Origen:</span> ${escapeHtml(e.source_path)}
               </div>
-              <div class="text-xs font-mono text-cyan-300 truncate" title="${e.target_path}">
-                <span class="text-slate-500">Destino:</span> ${e.target_path}
+              <div class="text-xs font-mono text-cyan-300 truncate" title="${escapeHtml(e.target_path)}">
+                <span class="text-slate-500">Destino:</span> ${escapeHtml(e.target_path)}
               </div>
             </div>
 
             <div class="flex flex-wrap items-center gap-2 shrink-0">
-              <button onclick="openExplorer('${e.target_path.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}')"
+              <button onclick="openExplorer('${escapeJs(e.target_path)}')"
                 class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200 transition">
                 Abrir destino
               </button>
@@ -508,7 +669,7 @@
                   Recrear enlace
                 </button>` : ''}
               ${item.status !== 'target_missing' ? `
-                <button onclick="startUndoFlow('${item.drive}', '${e.id}', '${e.source_path.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}', '${e.target_path.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}')"
+                <button onclick="startUndoFlow('${item.drive}', '${e.id}', '${escapeJs(e.source_path)}', '${escapeJs(e.target_path)}')"
                   class="px-3 py-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-xs font-medium text-white transition">
                   Deshacer
                 </button>` : ''}
@@ -538,11 +699,11 @@
             <input type="checkbox" class="restore-checkbox mt-1 w-4 h-4 accent-emerald-500" value="${e.id}" ${checked ? 'checked' : ''} />
             <div class="min-w-0 flex-1 space-y-1">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="text-sm font-medium text-white">${e.name}</span>
+                <span class="text-sm font-medium text-white">${escapeHtml(e.name)}</span>
                 <span class="px-2 py-0.5 rounded text-[10px] font-mono bg-indigo-500/20 text-indigo-300">/${e.link_type}</span>
                 ${statusBadge(item.status)}
               </div>
-              <div class="text-xs font-mono text-slate-400 truncate">${e.source_path} → ${e.target_path}</div>
+              <div class="text-xs font-mono text-slate-400 truncate">${escapeHtml(e.source_path)} → ${escapeHtml(e.target_path)}</div>
             </div>
           </label>
         `;
@@ -557,7 +718,7 @@
       if (linkType === 'J') {
         hint.textContent = 'Ideal para mover carpetas pesadas (juegos, AppData, cachés) entre discos locales sin requerir permisos de administrador.';
       } else if (linkType === 'D') {
-        hint.textContent = 'Enlace simbólico de directorio. Compatible con rutas locales y de red; requiere Administrador o Modo de Desarrollador.';
+        hint.textContent = 'Enlace simbólico de directorio. Compatible con rutas locales y de red; requiere Administrador.';
       } else {
         hint.textContent = 'Enlace duro para archivos individuales. Windows exige que el archivo origen y destino estén en la misma unidad NTFS.';
       }
@@ -572,6 +733,26 @@
       document.getElementById('previewCommand').textContent = (source && selectedDrive && name)
         ? `mklink /${linkType} "${source}" "${target}"`
         : `mklink /${linkType} "<origen>" "<destino>"`;
+
+      const warnBox = document.getElementById('adminWarningBox');
+      const createBtn = document.getElementById('createBtn');
+      let blockReason = '';
+      if (!isAdmin && linkType === 'D') {
+        blockReason = 'El modo /D requiere ejecutar MkLink Manager como Administrador.';
+      } else if (!isAdmin && selectedDrive === 'C:') {
+        blockReason = 'Mover archivos hacia la unidad C: requiere ejecutar MkLink Manager como Administrador.';
+      } else if (!isAdmin && source && isProtectedPath(source)) {
+        blockReason = 'La carpeta origen está en una ruta protegida del sistema en C:. Ejecuta la app como Administrador para moverla.';
+      }
+
+      if (blockReason) {
+        warnBox.textContent = blockReason;
+        warnBox.classList.remove('hidden');
+        createBtn.disabled = true;
+      } else {
+        warnBox.classList.add('hidden');
+        createBtn.disabled = false;
+      }
     }
 
     async function pickSource() {
@@ -614,12 +795,12 @@
           <input type="checkbox" class="proc-checkbox mt-1 w-4 h-4 accent-amber-500" value="${p.pid}" ${p.is_critical ? '' : 'checked'} />
           <div class="min-w-0 flex-1">
             <div class="flex items-center gap-2">
-              <span class="text-sm font-medium text-white">${p.name}</span>
+              <span class="text-sm font-medium text-white">${escapeHtml(p.name)}</span>
               <span class="text-[11px] font-mono text-slate-400">PID ${p.pid}</span>
               ${p.is_critical ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-rose-500/20 text-rose-300">Sistema</span>' : ''}
             </div>
-            <div class="text-[11px] text-amber-300/90">${p.reason}</div>
-            ${p.exe_path ? `<div class="text-[10px] font-mono text-slate-500 truncate">${p.exe_path}</div>` : ''}
+            <div class="text-[11px] text-amber-300/90">${escapeHtml(p.reason)}</div>
+            ${p.exe_path ? `<div class="text-[10px] font-mono text-slate-500 truncate">${escapeHtml(p.exe_path)}</div>` : ''}
           </div>
         </label>
       `).join('');
@@ -677,7 +858,19 @@
         return;
       }
       if (!selectedDrive) {
-        showToast('Selecciona una unidad destino.', 'error');
+        showToast('Selecciona una unidad destino disponible.', 'error');
+        return;
+      }
+      if (!isAdmin && link_type === 'D') {
+        showToast('El modo /D requiere ejecutar MkLink Manager como Administrador.', 'error');
+        return;
+      }
+      if (!isAdmin && selectedDrive === 'C:') {
+        showToast('Mover archivos hacia la unidad C: requiere ejecutar como Administrador.', 'error');
+        return;
+      }
+      if (!isAdmin && isProtectedPath(source_path)) {
+        showToast('Esa ruta protegida de C: requiere ejecutar MkLink Manager como Administrador.', 'error');
         return;
       }
 
@@ -761,6 +954,302 @@
       activeJobId = data.job_id;
     }
 
+    // ==================== ANALIZADOR PARALELO + TREEMAP ====================
+
+    function openAnalyzerForPath(path) {
+      switchTab('analyze');
+      startAnalyze(path);
+    }
+
+    async function pickAndAnalyzeFolder() {
+      const res = await fetch('/api/pick', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ link_type: 'J' })
+      });
+      const data = await res.json();
+      if (data.path) {
+        startAnalyze(data.path);
+      }
+    }
+
+    async function startAnalyze(path) {
+      document.getElementById('analyzeEmptyState').classList.add('hidden');
+      document.getElementById('analyzeResultsBox').classList.add('hidden');
+      document.getElementById('scanProgressBox').classList.remove('hidden');
+      document.getElementById('cancelScanBtn').classList.remove('hidden');
+      document.getElementById('scanProgressTitle').textContent = `Analizando ${path} en paralelo...`;
+      document.getElementById('scanBytesStat').textContent = '0 B';
+      document.getElementById('scanFilesStat').textContent = '0';
+      document.getElementById('scanDirsStat').textContent = '0';
+      document.getElementById('scanCurrentPath').textContent = path;
+
+      const res = await fetch('/api/analyze/start', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path })
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        document.getElementById('scanProgressBox').classList.add('hidden');
+        document.getElementById('cancelScanBtn').classList.add('hidden');
+        showToast(data.error || 'No se pudo iniciar el análisis.', 'error');
+        return;
+      }
+      activeScanId = data.scan_id;
+    }
+
+    async function cancelScan() {
+      await fetch('/api/analyze/cancel', { method: 'POST' });
+    }
+
+    async function loadAnalyzeView(targetPath = null) {
+      const wrapper = document.getElementById('treemapWrapper');
+      const width = Math.max(wrapper.clientWidth || 720, 300);
+      const height = Math.max(wrapper.clientHeight || 430, 260);
+
+      const res = await fetch('/api/analyze/view', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: targetPath, width, height })
+      });
+      if (!res.ok) return;
+
+      currentAnalyzeView = await res.json();
+      hoveredRectIndex = -1;
+      document.getElementById('analyzeEmptyState').classList.add('hidden');
+      document.getElementById('analyzeResultsBox').classList.remove('hidden');
+
+      renderBreadcrumbs();
+      renderHeavyList();
+      renderExtensionsLegend();
+      drawTreemap();
+    }
+
+    function renderBreadcrumbs() {
+      const v = currentAnalyzeView;
+      if (!v) return;
+      document.getElementById('upLevelBtn').disabled = v.breadcrumbs.length <= 1;
+      document.getElementById('currentFolderStats').textContent =
+        `${formatBytes(v.total_size)} · ${v.file_count.toLocaleString()} archivos`;
+
+      // No permitir mover la raíz completa de un disco (ej. C:\) con el botón directo
+      const isRootDrive = /^[a-zA-Z]:\\?$/.test(v.current_path.trim());
+      const moveBtn = document.getElementById('moveCurrentFolderBtn');
+      moveBtn.classList.toggle('hidden', isRootDrive);
+
+      const bar = document.getElementById('breadcrumbsBar');
+      bar.innerHTML = v.breadcrumbs.map((b, idx) => {
+        const sep = idx > 0 ? '<span class="text-slate-600 mx-0.5">›</span>' : '';
+        return `${sep}<button onclick="loadAnalyzeView('${escapeJs(b.path)}')" class="px-1.5 py-0.5 rounded hover:bg-slate-800 ${idx === v.breadcrumbs.length - 1 ? 'text-cyan-300 font-semibold' : 'text-slate-300'} transition">${escapeHtml(b.name)}</button>`;
+      }).join('');
+    }
+
+    function navigateUpLevel() {
+      if (!currentAnalyzeView || currentAnalyzeView.breadcrumbs.length <= 1) return;
+      const parent = currentAnalyzeView.breadcrumbs[currentAnalyzeView.breadcrumbs.length - 2];
+      loadAnalyzeView(parent.path);
+    }
+
+    function sendFolderToMkLink(folderPath) {
+      if (!folderPath) return;
+      document.getElementById('sourcePathInput').value = folderPath;
+      document.getElementById('linkTypeSelect').value = 'J';
+      updatePreview();
+      switchTab('create');
+      showToast(`Carpeta seleccionada como origen: ${folderPath}`, 'success');
+    }
+
+    function renderHeavyList() {
+      const v = currentAnalyzeView;
+      const box = document.getElementById('heavyListContainer');
+      if (!v || v.top_children.length === 0) {
+        box.innerHTML = '<div class="text-xs text-slate-500 text-center py-8">Sin elementos con tamaño en esta carpeta.</div>';
+        return;
+      }
+
+      box.innerHTML = v.top_children.map(item => `
+        <div class="p-2.5 rounded-xl bg-slate-900/75 border border-slate-800 hover:border-slate-600 transition space-y-1.5">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="w-2.5 h-2.5 rounded-sm shrink-0" style="background:${item.color}"></span>
+              <button ${item.is_dir ? `onclick="loadAnalyzeView('${escapeJs(item.path)}')"` : 'disabled'}
+                class="text-xs font-medium text-left truncate ${item.is_dir ? 'text-white hover:text-cyan-300 cursor-pointer' : 'text-slate-300 cursor-default'}"
+                title="${escapeHtml(item.path)}">
+                ${item.is_dir ? '📁 ' : ''}${escapeHtml(item.name)}
+              </button>
+            </div>
+            <span class="text-xs font-mono text-cyan-300 shrink-0">${formatBytes(item.size)}</span>
+          </div>
+          <div class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+            <div class="h-full rounded-full" style="width:${Math.max(1, Math.min(100, item.percent)).toFixed(1)}%; background:${item.color}"></div>
+          </div>
+          <div class="flex items-center justify-between text-[10px] text-slate-400">
+            <span>${item.percent.toFixed(1)}% · ${item.file_count.toLocaleString()} archivos</span>
+            ${item.is_dir ? `
+              <button onclick="sendFolderToMkLink('${escapeJs(item.path)}')"
+                class="text-indigo-300 hover:text-indigo-200 font-medium transition">
+                Mover con MkLink →
+              </button>` : ''}
+          </div>
+        </div>
+      `).join('');
+    }
+
+    function renderExtensionsLegend() {
+      const v = currentAnalyzeView;
+      const box = document.getElementById('extensionsLegend');
+      if (!v || v.extensions.length === 0) {
+        box.innerHTML = '<span class="text-xs text-slate-500">—</span>';
+        return;
+      }
+      box.innerHTML = v.extensions.map(ext => `
+        <span class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900/90 border border-slate-800 text-[11px] text-slate-300">
+          <span class="w-2 h-2 rounded-full" style="background:${ext.color}"></span>
+          <span class="font-mono text-white">${escapeHtml(ext.extension)}</span>
+          <span class="text-slate-400">${formatBytes(ext.size)} (${ext.percent.toFixed(1)}%)</span>
+        </span>
+      `).join('');
+    }
+
+    function drawTreemap() {
+      const v = currentAnalyzeView;
+      const canvas = document.getElementById('treemapCanvas');
+      const wrapper = document.getElementById('treemapWrapper');
+      if (!v || !canvas || !wrapper) return;
+
+      const dpr = window.devicePixelRatio || 1;
+      const width = wrapper.clientWidth || 720;
+      const height = wrapper.clientHeight || 430;
+      canvas.width = Math.floor(width * dpr);
+      canvas.height = Math.floor(height * dpr);
+
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+
+      document.getElementById('treemapRectCount').textContent = `${v.rects.length} bloques`;
+
+      v.rects.forEach((r, idx) => {
+        const pad = 1.25;
+        const x = r.x + pad;
+        const y = r.y + pad;
+        const w = Math.max(0, r.w - pad * 2);
+        const h = Math.max(0, r.h - pad * 2);
+        if (w < 1 || h < 1) return;
+
+        // Sombreado tipo cojín (cushion) ligero y nítido
+        const grad = ctx.createLinearGradient(x, y, x + w, y + h);
+        grad.addColorStop(0, r.color);
+        grad.addColorStop(1, '#0f172a');
+
+        ctx.fillStyle = r.color;
+        ctx.fillRect(x, y, w, h);
+
+        ctx.globalAlpha = idx === hoveredRectIndex ? 0.14 : 0.34;
+        ctx.fillStyle = grad;
+        ctx.fillRect(x, y, w, h);
+        ctx.globalAlpha = 1;
+
+        // Brillo superior sutil
+        ctx.fillStyle = 'rgba(255,255,255,0.12)';
+        ctx.fillRect(x, y, w, Math.min(2, h));
+
+        // Borde
+        ctx.strokeStyle = idx === hoveredRectIndex ? '#ffffff' : 'rgba(15,23,42,0.85)';
+        ctx.lineWidth = idx === hoveredRectIndex ? 2 : 1;
+        ctx.strokeRect(x, y, w, h);
+
+        // Etiqueta dentro del bloque si cabe cómodamente
+        if (w > 64 && h > 32) {
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x + 4, y + 3, w - 8, h - 6);
+          ctx.clip();
+
+          ctx.fillStyle = '#ffffff';
+          ctx.font = '600 11px Segoe UI, system-ui, sans-serif';
+          ctx.fillText((r.is_dir ? '📁 ' : '') + r.name, x + 6, y + 16);
+
+          if (h > 44) {
+            ctx.fillStyle = 'rgba(226,232,240,0.85)';
+            ctx.font = '500 10px Consolas, monospace';
+            ctx.fillText(`${formatBytes(r.size)} (${r.percent.toFixed(1)}%)`, x + 6, y + 30);
+          }
+          ctx.restore();
+        }
+      });
+    }
+
+    function setupTreemapEvents() {
+      const canvas = document.getElementById('treemapCanvas');
+      const tooltip = document.getElementById('treemapTooltip');
+
+      const hitTest = (e) => {
+        if (!currentAnalyzeView) return -1;
+        const rect = canvas.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        return currentAnalyzeView.rects.findIndex(r =>
+          mx >= r.x && mx <= r.x + r.w && my >= r.y && my <= r.y + r.h
+        );
+      };
+
+      canvas.addEventListener('mousemove', (e) => {
+        const idx = hitTest(e);
+        if (idx !== hoveredRectIndex) {
+          hoveredRectIndex = idx;
+          drawTreemap();
+        }
+        if (idx >= 0) {
+          const r = currentAnalyzeView.rects[idx];
+          const bounds = canvas.getBoundingClientRect();
+          const left = Math.min(e.clientX - bounds.left + 14, bounds.width - 260);
+          const top = Math.min(e.clientY - bounds.top + 14, bounds.height - 95);
+          tooltip.style.left = `${Math.max(8, left)}px`;
+          tooltip.style.top = `${Math.max(8, top)}px`;
+          tooltip.innerHTML = `
+            <div class="font-semibold text-white truncate">${r.is_dir ? '📁 ' : ''}${escapeHtml(r.name)}</div>
+            <div class="font-mono text-cyan-300">${formatBytes(r.size)} (${r.percent.toFixed(1)}%) · ${r.file_count.toLocaleString()} archivos</div>
+            <div class="text-[10px] font-mono text-slate-400 truncate">${escapeHtml(r.path)}</div>
+            ${r.is_dir ? '<div class="text-[10px] text-indigo-300 pt-0.5">Clic para abrir carpeta</div>' : ''}
+          `;
+          tooltip.classList.remove('hidden');
+        } else {
+          tooltip.classList.add('hidden');
+        }
+      });
+
+      canvas.addEventListener('mouseleave', () => {
+        hoveredRectIndex = -1;
+        tooltip.classList.add('hidden');
+        drawTreemap();
+      });
+
+      canvas.addEventListener('click', (e) => {
+        const idx = hitTest(e);
+        if (idx >= 0) {
+          const r = currentAnalyzeView.rects[idx];
+          if (r.is_dir) {
+            loadAnalyzeView(r.path);
+          }
+        }
+      });
+
+      canvas.addEventListener('contextmenu', (e) => {
+        e.preventDefault();
+        navigateUpLevel();
+      });
+
+      window.addEventListener('resize', () => {
+        if (currentAnalyzeView && !document.getElementById('tab-analyze').classList.contains('hidden')) {
+          loadAnalyzeView(currentAnalyzeView.current_path);
+        }
+      });
+    }
+
+    // ==================== SSE STREAMS ====================
+
     function connectSSE() {
       const es = new EventSource('/api/events');
       es.onmessage = (event) => {
@@ -790,9 +1279,38 @@
           refreshAll();
         }
       };
-      es.onerror = () => {
-        setTimeout(connectSSE, 2000);
+      es.onerror = () => setTimeout(connectSSE, 2000);
+    }
+
+    function connectAnalyzeSSE() {
+      const es = new EventSource('/api/analyze/events');
+      es.onmessage = (event) => {
+        const p = JSON.parse(event.data);
+        if (activeScanId && p.scan_id !== activeScanId) return;
+
+        document.getElementById('scanBytesStat').textContent = formatBytes(p.bytes_scanned);
+        document.getElementById('scanFilesStat').textContent = (p.files_scanned || 0).toLocaleString();
+        document.getElementById('scanDirsStat').textContent = (p.dirs_scanned || 0).toLocaleString();
+        document.getElementById('scanElapsed').textContent = `${((p.elapsed_ms || 0) / 1000).toFixed(1)} s`;
+        if (p.current_path) {
+          document.getElementById('scanCurrentPath').textContent = p.current_path;
+        }
+
+        if (p.finished) {
+          document.getElementById('scanProgressBox').classList.add('hidden');
+          document.getElementById('cancelScanBtn').classList.add('hidden');
+          if (p.error || p.cancelled) {
+            showToast(p.error || 'Escaneo cancelado.', 'info');
+            if (!currentAnalyzeView) {
+              document.getElementById('analyzeEmptyState').classList.remove('hidden');
+            }
+          } else {
+            showToast(`Análisis completado: ${formatBytes(p.bytes_scanned)} en ${(p.elapsed_ms / 1000).toFixed(1)} s`, 'success');
+            loadAnalyzeView(null);
+          }
+        }
       };
+      es.onerror = () => setTimeout(connectAnalyzeSSE, 2000);
     }
 
     async function refreshAll() {
@@ -801,7 +1319,9 @@
       await loadLinks();
     }
 
+    setupTreemapEvents();
     connectSSE();
+    connectAnalyzeSSE();
     refreshAll();
   </script>
 </body>
