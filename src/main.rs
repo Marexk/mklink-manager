@@ -5,6 +5,7 @@ mod drives;
 mod fs_ops;
 mod manifest;
 mod models;
+mod pending;
 mod processes;
 
 use analyzer::{AnalyzeViewResponse, FileNode, ScanProgressEvent};
@@ -20,8 +21,9 @@ use axum::{
 };
 use futures_util::stream::Stream;
 use models::{
-    ApiError, CheckProcessesRequest, CheckProcessesResponse, CreateLinkRequest,
-    JobStartedResponse, OpenExplorerRequest, PickRequest, PickResponse, ProgressEvent,
+    ApiError, CancelPendingRequest, CheckProcessesRequest, CheckProcessesResponse,
+    CreateLinkRequest, DiscardCandidateRequest, JobStartedResponse, OpenExplorerRequest,
+    PendingJob, PendingStateResponse, PickRequest, PickResponse, ProgressEvent,
     RestoreLinksRequest, SystemInfoResponse, UndoLinkRequest,
 };
 use serde::{Deserialize, Serialize};
@@ -83,6 +85,12 @@ fn portable_webview_data_dir() -> PathBuf {
 }
 
 fn main() {
+    // 0. Modo silencioso al arrancar Windows (RunOnce): ejecuta tareas pendientes SIN abrir WebView2 ni GPU
+    if std::env::args().any(|arg| arg == "--apply-pending") {
+        pending::execute_pending_jobs_headless();
+        return;
+    }
+
     // 1. Iniciar servidor HTTP + SSE local en un hilo dedicado con Tokio
     let (addr_tx, addr_rx) = mpsc::channel::<String>();
 
@@ -114,6 +122,10 @@ fn main() {
                 .route("/api/restore", post(api_restore_links))
                 .route("/api/open-explorer", post(api_open_explorer))
                 .route("/api/events", get(api_sse_events))
+                .route("/api/pending", get(api_list_pending))
+                .route("/api/pending/schedule", post(api_schedule_pending))
+                .route("/api/pending/cancel", post(api_cancel_pending))
+                .route("/api/pending/discard", post(api_discard_candidate))
                 .route("/api/analyze/start", post(api_analyze_start))
                 .route("/api/analyze/cancel", post(api_analyze_cancel))
                 .route("/api/analyze/view", post(api_analyze_view))
@@ -137,9 +149,14 @@ fn main() {
         .recv()
         .expect("No se recibió la dirección del servidor local");
 
-    // 2. Configurar WebView2 en modo 100% portable (solo en la raíz del ejecutable)
+    // 2. Configurar WebView2 en modo 100% portable y SIN aceleración GPU
+    //    (así nuestro propio WebView2 nunca bloquea carpetas de caché GPU como NVIDIA\DXCache)
     let webview_data_dir = portable_webview_data_dir();
     std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_data_dir);
+    std::env::set_var(
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+        "--disable-gpu --disable-gpu-compositing",
+    );
 
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
@@ -157,7 +174,7 @@ fn main() {
         .build(&window)
         .expect("No se pudo inicializar WebView2. Asegúrate de tener Microsoft Edge WebView2 Runtime instalado.");
 
-    // 3. Bucle de eventos nativo (al cerrar la ventana finaliza la app completa)
+    // 3. Bucle de eventos nativo
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         if let Event::WindowEvent {
@@ -263,7 +280,6 @@ async fn api_create_link(
             req.source_path,
             req.target_drive,
             req.link_type,
-            req.strategy,
             req.kill_pids,
             tx,
         );
@@ -336,6 +352,69 @@ async fn api_sse_events(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
+// --- Endpoints de Tareas Pendientes al Reiniciar (RunOnce) ---
+
+async fn api_list_pending() -> Json<PendingStateResponse> {
+    let resp = tokio::task::spawn_blocking(|| PendingStateResponse {
+        jobs: pending::load_pending_jobs(),
+        last_report: pending::load_and_clear_report(),
+    })
+    .await
+    .unwrap_or(PendingStateResponse {
+        jobs: Vec::new(),
+        last_report: None,
+    });
+    Json(resp)
+}
+
+async fn api_schedule_pending(
+    Json(job): Json<PendingJob>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let res = tokio::task::spawn_blocking(move || pending::schedule_pending_job(job))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiError {
+                    error: e.to_string(),
+                }),
+            )
+        })?;
+
+    match res {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(err) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: err }))),
+    }
+}
+
+async fn api_cancel_pending(
+    Json(req): Json<CancelPendingRequest>,
+) -> Result<StatusCode, (StatusCode, Json<ApiError>)> {
+    let res = tokio::task::spawn_blocking(move || pending::cancel_pending_job(&req.job_id))
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiError {
+                    error: e.to_string(),
+                }),
+            )
+        })?;
+
+    match res {
+        Ok(()) => Ok(StatusCode::NO_CONTENT),
+        Err(err) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(ApiError { error: err }))),
+    }
+}
+
+async fn api_discard_candidate(Json(req): Json<DiscardCandidateRequest>) -> StatusCode {
+    let _ = tokio::task::spawn_blocking(move || {
+        pending::discard_target_copy(&req.target_path, req.is_file);
+    })
+    .await;
+    StatusCode::NO_CONTENT
+}
+
 // --- Endpoints del Analizador de Espacio (Escaneo Paralelo + Squarified Treemap) ---
 
 async fn api_analyze_start(
@@ -352,7 +431,6 @@ async fn api_analyze_start(
         ));
     }
 
-    // Cancelar cualquier escaneo anterior en curso y crear una nueva bandera de cancelación
     let new_cancel = Arc::new(AtomicBool::new(false));
     if let Ok(mut guard) = state.scan_cancel.lock() {
         guard.store(true, Ordering::Relaxed);
@@ -402,11 +480,7 @@ async fn api_analyze_view(
     State(state): State<AppState>,
     Json(req): Json<AnalyzeViewRequest>,
 ) -> Result<Json<AnalyzeViewResponse>, (StatusCode, Json<ApiError>)> {
-    let tree_opt = state
-        .last_scan
-        .read()
-        .ok()
-        .and_then(|g| g.clone());
+    let tree_opt = state.last_scan.read().ok().and_then(|g| g.clone());
 
     let Some(root) = tree_opt else {
         return Err((

@@ -69,13 +69,9 @@ pub struct LinkEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryStatus {
-    /// El enlace existe en `source_path` y el destino existe en `target_path`.
     Active,
-    /// `target_path` existe en la unidad, pero `source_path` no existe (típico tras instalar Windows nuevo).
     ReadyToRestore,
-    /// `target_path` existe, pero en `source_path` hay una carpeta/archivo normal (no enlace).
     SourceConflict,
-    /// `target_path` ya no existe en la unidad de respaldo.
     TargetMissing,
 }
 
@@ -90,11 +86,8 @@ pub struct EnrichedLinkEntry {
 /// Información de una unidad de almacenamiento disponible.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriveInfo {
-    /// Ejemplo: `"D:"`
     pub letter: String,
-    /// Ejemplo: `"Datos"`
     pub label: String,
-    /// Ejemplo: `"NTFS"`
     pub filesystem: String,
     pub total_bytes: u64,
     pub free_bytes: u64,
@@ -113,12 +106,36 @@ pub struct LockingProcess {
     pub is_critical: bool,
 }
 
+/// Datos de una tarea lista para aplicarse en el próximo reinicio (RunOnce) cuando hubo archivos bloqueados.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingJob {
+    pub id: String,
+    pub name: String,
+    pub source_path: String,
+    pub target_path: String,
+    pub drive: String,
+    pub link_type: LinkType,
+    pub is_file: bool,
+    pub locked_files_count: u64,
+    pub total_bytes: u64,
+    pub total_files: u64,
+    pub created_at: String,
+}
+
+/// Reporte generado tras ejecutar `--apply-pending` al reiniciar Windows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingReport {
+    pub executed_at: String,
+    pub succeeded: Vec<String>,
+    pub failed: Vec<String>,
+}
+
 /// Evento de progreso enviado en tiempo real por SSE a la interfaz HTML.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProgressEvent {
     pub job_id: String,
-    pub operation: String, // "create" | "undo" | "restore"
-    pub phase: String,     // "scanning" | "closing_processes" | "moving" | "linking" | "manifest" | "done" | "error"
+    pub operation: String,
+    pub phase: String,
     pub message: String,
     pub current_file: String,
     pub files_done: u64,
@@ -129,6 +146,11 @@ pub struct ProgressEvent {
     pub speed_bps: u64,
     pub finished: bool,
     pub error: Option<String>,
+    /// Si es `true`, la copia principal ya se realizó en destino y se ofrece finalizar al reiniciar.
+    #[serde(default)]
+    pub needs_reboot: bool,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub pending_candidate: Option<PendingJob>,
 }
 
 // --- Payloads de la API HTTP ---
@@ -154,31 +176,11 @@ pub struct CheckProcessesResponse {
     pub processes: Vec<LockingProcess>,
 }
 
-/// Estrategia de protección durante el movimiento de archivos antes de crear el enlace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MoveStrategy {
-    /// Renombra y bloquea la ruta origen antes de copiar para impedir acceso a otras apps.
-    Isolate,
-    /// Marca los archivos origen como solo lectura mientras se copian para evitar escrituras.
-    ReadOnly,
-    /// Copia primero, cierra procesos justo antes del enlace, vacía la ruta y enlaza al instante.
-    CloseBeforeLink,
-}
-
-impl Default for MoveStrategy {
-    fn default() -> Self {
-        Self::CloseBeforeLink
-    }
-}
-
 #[derive(Debug, Deserialize)]
 pub struct CreateLinkRequest {
     pub source_path: String,
     pub target_drive: String,
     pub link_type: LinkType,
-    #[serde(default)]
-    pub strategy: MoveStrategy,
     #[serde(default)]
     pub kill_pids: Vec<u32>,
 }
@@ -195,11 +197,27 @@ pub struct UndoLinkRequest {
 pub struct RestoreLinksRequest {
     pub drive: String,
     pub entry_ids: Vec<String>,
-    /// Si existe una carpeta normal en `source_path`, respaldarla como `<nombre>.bak_<timestamp>` antes de crear el enlace.
     #[serde(default)]
     pub backup_existing_conflicts: bool,
     #[serde(default)]
     pub kill_pids: Vec<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DiscardCandidateRequest {
+    pub target_path: String,
+    pub is_file: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CancelPendingRequest {
+    pub job_id: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PendingStateResponse {
+    pub jobs: Vec<PendingJob>,
+    pub last_report: Option<PendingReport>,
 }
 
 #[derive(Debug, Deserialize)]

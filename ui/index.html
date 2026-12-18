@@ -69,14 +69,6 @@
       </div>
 
       <div class="flex items-center gap-3">
-        <div class="relative group">
-          <span id="adminBadge" class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-slate-800 text-slate-300 border border-slate-700 cursor-help">
-            <span class="w-2 h-2 rounded-full bg-slate-500"></span> Verificando permisos...
-          </span>
-          <div id="adminTooltip" class="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute right-0 top-full mt-2 w-72 p-3 rounded-xl bg-slate-900/95 border border-slate-700 shadow-2xl text-[11px] leading-relaxed text-slate-200 z-50">
-            Inicia como Administrador para habilitar enlaces simbólicos (/D), mover hacia la unidad C: o modificar carpetas protegidas del sistema.
-          </div>
-        </div>
         <button onclick="refreshAll()" title="Reescanear unidades de almacenamiento y manifests mklink.json" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-medium text-slate-200 transition flex items-center gap-1.5">
           <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
@@ -108,6 +100,18 @@
   </header>
 
   <main class="max-w-6xl mx-auto px-6 py-8 space-y-6">
+
+    <!-- Banner de tareas pendientes para el próximo reinicio (RunOnce) -->
+    <div id="pendingBanner" class="hidden glass rounded-2xl p-4 border border-cyan-500/40 bg-cyan-950/30 space-y-3">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2.5">
+          <span class="w-2.5 h-2.5 rounded-full bg-cyan-400 animate-pulse"></span>
+          <span class="text-sm font-semibold text-white">Enlaces programados para el próximo reinicio</span>
+        </div>
+        <span class="text-[11px] text-cyan-300">Se aplicarán automáticamente al arrancar Windows antes de iniciar sesión (sincronización delta rápida)</span>
+      </div>
+      <div id="pendingJobsList" class="space-y-2"></div>
+    </div>
 
     <!-- ==================== TAB 1: CREAR ENLACE ==================== -->
     <section id="tab-create" class="space-y-6">
@@ -187,32 +191,6 @@
           </div>
 
           <div class="space-y-3">
-            <div class="space-y-2">
-              <div class="text-xs font-medium text-slate-300">Modo de protección durante el movimiento</div>
-              <div class="space-y-1.5 text-xs">
-                <label class="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-900/75 border border-slate-800 hover:border-indigo-500/50 cursor-pointer">
-                  <input type="radio" name="moveStrategy" value="close_before_link" checked class="mt-0.5 accent-indigo-500" />
-                  <div>
-                    <div class="font-medium text-white">Detener procesos antes del enlace</div>
-                    <div class="text-[11px] text-slate-400">Copia primero, cierra procesos en uso justo antes de vaciar la ruta y enlaza al instante.</div>
-                  </div>
-                </label>
-                <label class="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-900/75 border border-slate-800 hover:border-indigo-500/50 cursor-pointer">
-                  <input type="radio" name="moveStrategy" value="read_only" class="mt-0.5 accent-indigo-500" />
-                  <div>
-                    <div class="font-medium text-white">Solo lectura durante la copia</div>
-                    <div class="text-[11px] text-slate-400">Cambia los archivos origen a solo lectura mientras se copian para evitar escritura.</div>
-                  </div>
-                </label>
-                <label class="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-900/75 border border-slate-800 hover:border-indigo-500/50 cursor-pointer">
-                  <input type="radio" name="moveStrategy" value="isolate" class="mt-0.5 accent-indigo-500" />
-                  <div>
-                    <div class="font-medium text-white">Aislamiento estricto de ruta</div>
-                    <div class="text-[11px] text-slate-400">Renombra y bloquea la carpeta origen antes de copiar para impedir acceso a otras apps.</div>
-                  </div>
-                </label>
-              </div>
-            </div>
             <div id="adminWarningBox" class="hidden p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-xs text-amber-200"></div>
             <button id="createBtn" onclick="startCreateFlow()"
               class="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-indigo-600 to-cyan-600 hover:from-indigo-500 hover:to-cyan-500 text-white font-semibold text-sm shadow-lg shadow-indigo-600/25 transition disabled:opacity-50 disabled:cursor-not-allowed">
@@ -439,6 +417,15 @@
         </div>
       </div>
 
+      <div id="progressRebootActions" class="hidden flex-col sm:flex-row justify-end gap-2.5 pt-2 border-t border-slate-800">
+        <button onclick="discardRebootCandidate()" class="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition">
+          Cancelar y limpiar copia
+        </button>
+        <button onclick="scheduleRebootCandidate()" class="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-600 to-emerald-600 hover:from-cyan-500 hover:to-emerald-500 text-xs font-semibold text-white shadow-lg transition">
+          Aplicar en el próximo reinicio
+        </button>
+      </div>
+
       <div id="progressFooter" class="hidden justify-end pt-1">
         <button onclick="closeProgressModal()" class="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold transition">
           Cerrar
@@ -457,6 +444,7 @@
     let selectedDrive = null;
     let pendingAction = null;
     let activeJobId = null;
+    let currentRebootCandidate = null;
 
     // Estado del analizador Treemap
     let activeScanId = null;
@@ -520,26 +508,22 @@
       const res = await fetch('/api/system');
       const info = await res.json();
       isAdmin = Boolean(info.is_admin);
-      const badge = document.getElementById('adminBadge');
       const optD = document.getElementById('linkTypeOptionD');
       const linkSelect = document.getElementById('linkTypeSelect');
+      const createBtn = document.getElementById('createBtn');
 
-      const tooltip = document.getElementById('adminTooltip');
       if (isAdmin) {
-        badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 cursor-help';
-        badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-400"></span> Administrador';
-        tooltip.textContent = 'Ejecutando con permisos de Administrador: todos los modos (/J, /D, /H) y rutas protegidas están habilitados.';
         optD.disabled = false;
         optD.textContent = '/D — Enlace simbólico de directorio (Directory Symlink)';
+        createBtn.textContent = 'Verificar procesos y crear enlace';
       } else {
-        badge.className = 'inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30 cursor-help';
-        badge.innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-400"></span> Usuario estándar';
-        tooltip.textContent = 'Inicia como Administrador para habilitar enlaces simbólicos (/D), mover hacia la unidad C: o modificar carpetas protegidas del sistema.';
         optD.disabled = true;
         optD.textContent = '/D — Enlace simbólico de directorio (Requiere Administrador)';
         if (linkSelect.value === 'D') {
           linkSelect.value = 'J';
         }
+        createBtn.textContent = 'Requiere ejecutar como Administrador';
+        createBtn.disabled = true;
       }
     }
 
@@ -771,12 +755,8 @@
       const warnBox = document.getElementById('adminWarningBox');
       const createBtn = document.getElementById('createBtn');
       let blockReason = '';
-      if (!isAdmin && linkType === 'D') {
-        blockReason = 'El modo /D requiere ejecutar MkLink Manager como Administrador.';
-      } else if (!isAdmin && selectedDrive === 'C:') {
-        blockReason = 'Mover archivos hacia la unidad C: requiere ejecutar MkLink Manager como Administrador.';
-      } else if (!isAdmin && source && isProtectedPath(source)) {
-        blockReason = 'La carpeta origen está en una ruta protegida del sistema en C:. Ejecuta la app como Administrador para moverla.';
+      if (!isAdmin) {
+        blockReason = 'MkLink Manager requiere permisos de Administrador para crear enlaces y programar tareas de arranque a prueba de fallos.';
       }
 
       if (blockReason) {
@@ -870,6 +850,9 @@
       document.getElementById('progressSpeedStat').textContent = '0 MB/s';
       document.getElementById('progressFooter').classList.add('hidden');
       document.getElementById('progressFooter').classList.remove('flex');
+      document.getElementById('progressRebootActions').classList.add('hidden');
+      document.getElementById('progressRebootActions').classList.remove('flex');
+      currentRebootCandidate = null;
 
       const modal = document.getElementById('progressModal');
       modal.classList.remove('hidden');
@@ -886,7 +869,6 @@
     async function startCreateFlow() {
       const source_path = document.getElementById('sourcePathInput').value.trim();
       const link_type = document.getElementById('linkTypeSelect').value;
-      const strategy = document.querySelector('input[name="moveStrategy"]:checked')?.value || 'close_before_link';
 
       if (!source_path) {
         showToast('Selecciona primero la carpeta o archivo origen.', 'error');
@@ -914,7 +896,7 @@
         const res = await fetch('/api/create', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ source_path, target_drive: selectedDrive, link_type, strategy, kill_pids })
+          body: JSON.stringify({ source_path, target_drive: selectedDrive, link_type, kill_pids })
         });
         const data = await res.json();
         if (!res.ok) {
@@ -1304,14 +1286,21 @@
 
         if (p.finished) {
           document.getElementById('progressBar').classList.remove('progress-stripe');
-          document.getElementById('progressFooter').classList.remove('hidden');
-          document.getElementById('progressFooter').classList.add('flex');
-          if (p.error) {
-            showToast(p.error, 'error');
+          if (p.needs_reboot && p.pending_candidate) {
+            currentRebootCandidate = p.pending_candidate;
+            document.getElementById('progressTitle').textContent = 'Carpeta en uso — Listo para aplicar al reiniciar';
+            document.getElementById('progressRebootActions').classList.remove('hidden');
+            document.getElementById('progressRebootActions').classList.add('flex');
           } else {
-            showToast(p.message, 'success');
+            document.getElementById('progressFooter').classList.remove('hidden');
+            document.getElementById('progressFooter').classList.add('flex');
+            if (p.error) {
+              showToast(p.error, 'error');
+            } else {
+              showToast(p.message, 'success');
+            }
+            refreshAll();
           }
-          refreshAll();
         }
       };
       es.onerror = () => setTimeout(connectSSE, 2000);
@@ -1348,10 +1337,90 @@
       es.onerror = () => setTimeout(connectAnalyzeSSE, 2000);
     }
 
+    async function loadPendingJobs() {
+      const res = await fetch('/api/pending');
+      const data = await res.json();
+      const banner = document.getElementById('pendingBanner');
+      const list = document.getElementById('pendingJobsList');
+
+      if (data.last_report) {
+        const ok = data.last_report.succeeded || [];
+        const bad = data.last_report.failed || [];
+        if (ok.length > 0 && bad.length === 0) {
+          showToast(`Se completaron ${ok.length} enlace(s) programados al reiniciar.`, 'success');
+        } else if (bad.length > 0) {
+          showToast(`Reporte tras reinicio — OK: ${ok.length}, Errores: ${bad.join(' | ')}`, 'error');
+        }
+      }
+
+      const jobs = data.jobs || [];
+      if (jobs.length === 0) {
+        banner.classList.add('hidden');
+        list.innerHTML = '';
+        return;
+      }
+
+      banner.classList.remove('hidden');
+      list.innerHTML = jobs.map(j => `
+        <div class="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-slate-900/80 border border-slate-800 text-xs">
+          <div class="min-w-0 space-y-0.5">
+            <div class="font-semibold text-white">${escapeHtml(j.name)} <span class="font-mono text-cyan-300">/${j.link_type}</span> · ${formatBytes(j.total_bytes)} pre-copiados</div>
+            <div class="font-mono text-[11px] text-slate-400 truncate">${escapeHtml(j.source_path)} → ${escapeHtml(j.target_path)}</div>
+          </div>
+          <button onclick="cancelPendingJob('${j.id}')"
+            class="px-3 py-1.5 rounded-lg bg-rose-600/80 hover:bg-rose-500 text-white text-xs font-medium transition shrink-0">
+            Cancelar y limpiar
+          </button>
+        </div>
+      `).join('');
+    }
+
+    async function scheduleRebootCandidate() {
+      if (!currentRebootCandidate) return;
+      const res = await fetch('/api/pending/schedule', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(currentRebootCandidate)
+      });
+      if (res.ok) {
+        showToast('Enlace programado para el próximo arranque de Windows (antes de iniciar sesión). Ya puedes reiniciar cuando quieras.', 'success');
+      } else {
+        const data = await res.json().catch(() => ({}));
+        showToast(data.error || 'No se pudo programar la tarea al reiniciar.', 'error');
+      }
+      closeProgressModal();
+    }
+
+    async function discardRebootCandidate() {
+      if (currentRebootCandidate) {
+        await fetch('/api/pending/discard', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            target_path: currentRebootCandidate.target_path,
+            is_file: currentRebootCandidate.is_file
+          })
+        });
+        showToast('Copia parcial eliminada y operación cancelada.', 'info');
+      }
+      closeProgressModal();
+    }
+
+    async function cancelPendingJob(job_id) {
+      await fetch('/api/pending/cancel', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job_id })
+      });
+      showToast('Tarea pendiente cancelada y copia eliminada.', 'info');
+      refreshAll();
+    }
+
     async function refreshAll() {
       await loadSystemInfo();
       await loadDrives();
       await loadLinks();
+      await loadPendingJobs();
     }
 
     setupTreemapEvents();

@@ -20,3 +20,7 @@ desktop.ini
 .idea/
 *.swp
 *.swo
+
+# Portable pending reboot state
+pending_jobs.json
+pending_report.json

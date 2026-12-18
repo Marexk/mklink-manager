@@ -35,7 +35,6 @@ const SKIP_RELAUNCH_NAMES: &[&str] = &[
 /// Información capturada antes de cerrar un proceso para poder reabrirlo al terminar la operación.
 #[derive(Debug, Clone)]
 pub struct ClosedProcessInfo {
-    pub name: String,
     pub exe_path: PathBuf,
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
@@ -330,7 +329,6 @@ pub fn terminate_processes(pids: &[u32]) -> Result<Vec<ClosedProcessInfo>, Strin
                     snapshots.insert(
                         pid,
                         ClosedProcessInfo {
-                            name,
                             exe_path: exe.to_path_buf(),
                             args: cmd_vec,
                             cwd: p.cwd().map(|c| c.to_path_buf()),

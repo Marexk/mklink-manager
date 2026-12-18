@@ -3,9 +3,11 @@ use crate::manifest::{
     is_reparse_point, mklink_root_dir, normalize_drive, read_manifest, remove_entry,
     resolve_target_path, upsert_entry,
 };
-use crate::models::{LinkEntry, LinkType, MoveStrategy, ProgressEvent};
-use crate::processes::{find_locking_processes, relaunch_closed_processes, terminate_processes, ClosedProcessInfo};
-use std::fs::{self, File, OpenOptions};
+use crate::models::{LinkEntry, LinkType, PendingJob, ProgressEvent};
+use crate::processes::{
+    find_locking_processes, relaunch_closed_processes, terminate_processes, ClosedProcessInfo,
+};
+use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,8 +15,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use walkdir::WalkDir;
 
-#[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -37,106 +37,7 @@ fn is_protected_system_path(path: &str) -> bool {
         .any(|prefix| lower == *prefix || lower.starts_with(&format!("{}\\", prefix)))
 }
 
-/// Bloqueo temporal en la ruta origen durante el movimiento (modo Aislamiento estricto):
-/// Crea un archivo exclusivo de 0 bytes en `path` (`share_mode(0)`) para impedir que otra app
-/// recree la carpeta origen o escriba en ella mientras se realiza la copia.
-struct SourcePathGuard {
-    path: PathBuf,
-    handle: Option<File>,
-}
-
-impl SourcePathGuard {
-    fn acquire(path: &Path) -> Option<Self> {
-        let mut opts = OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(windows)]
-        {
-            opts.share_mode(0);
-        }
-        opts.open(path).ok().map(|file| Self {
-            path: path.to_path_buf(),
-            handle: Some(file),
-        })
-    }
-
-    fn release(mut self) {
-        self.handle.take();
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-impl Drop for SourcePathGuard {
-    fn drop(&mut self) {
-        if self.handle.take().is_some() {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-/// Marca todos los archivos escribibles de un árbol como solo lectura y devuelve la lista
-/// exacta de archivos modificados para poder restaurar sus permisos originales.
-fn set_tree_readonly(root: &Path) -> Vec<PathBuf> {
-    let mut modified = Vec::new();
-    if root.is_file() {
-        if let Ok(meta) = fs::metadata(root) {
-            let mut perms = meta.permissions();
-            if !perms.readonly() {
-                perms.set_readonly(true);
-                if fs::set_permissions(root, perms).is_ok() {
-                    modified.push(root.to_path_buf());
-                }
-            }
-        }
-        return modified;
-    }
-
-    for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
-        if entry.file_type().is_file() {
-            let p = entry.path();
-            if let Ok(meta) = entry.metadata() {
-                let mut perms = meta.permissions();
-                if !perms.readonly() {
-                    perms.set_readonly(true);
-                    if fs::set_permissions(p, perms).is_ok() {
-                        modified.push(p.to_path_buf());
-                    }
-                }
-            }
-        }
-    }
-    modified
-}
-
-/// Restaura el atributo escribible en los archivos que originalmente no eran de solo lectura.
-fn restore_writable(paths: &[PathBuf]) {
-    for p in paths {
-        if let Ok(meta) = fs::metadata(p) {
-            let mut perms = meta.permissions();
-            if perms.readonly() {
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(p, perms);
-            }
-        }
-    }
-}
-
-/// Quita el atributo de solo lectura en los archivos copiados en destino que correspondían a `modified_src`.
-fn restore_writable_in_target(src_root: &Path, dst_root: &Path, modified_src: &[PathBuf]) {
-    if src_root.is_file() {
-        if !modified_src.is_empty() {
-            restore_writable(&[dst_root.to_path_buf()]);
-        }
-        return;
-    }
-    let dst_paths: Vec<PathBuf> = modified_src
-        .iter()
-        .filter_map(|p| p.strip_prefix(src_root).ok().map(|rel| dst_root.join(rel)))
-        .collect();
-    restore_writable(&dst_paths);
-}
-
-/// Cierra procesos no críticos que sigan usando `source` justo antes de vaciar/reemplazar y enlazar,
-/// devolviendo los datos de los procesos cerrados para poder reabrirlos al finalizar.
+/// Cierra procesos no críticos que sigan usando `source` justo antes de vaciar/reemplazar y enlazar.
 fn close_locking_before_link(source: &Path, approved_pids: &[u32]) -> Vec<ClosedProcessInfo> {
     let mut pids_to_kill: Vec<u32> = approved_pids.to_vec();
     let detected = find_locking_processes(&[source]);
@@ -154,6 +55,40 @@ fn close_locking_before_link(source: &Path, approved_pids: &[u32]) -> Vec<Closed
 
 fn emit(tx: &broadcast::Sender<ProgressEvent>, ev: ProgressEvent) {
     let _ = tx.send(ev);
+}
+
+fn make_progress(
+    job_id: &str,
+    operation: &str,
+    phase: &str,
+    message: String,
+    current_file: String,
+    files_done: u64,
+    total_files: u64,
+    bytes_done: u64,
+    total_bytes: u64,
+    percent: f64,
+    speed_bps: u64,
+    finished: bool,
+    error: Option<String>,
+) -> ProgressEvent {
+    ProgressEvent {
+        job_id: job_id.to_string(),
+        operation: operation.to_string(),
+        phase: phase.to_string(),
+        message,
+        current_file,
+        files_done,
+        total_files,
+        bytes_done,
+        total_bytes,
+        percent,
+        speed_bps,
+        finished,
+        error,
+        needs_reboot: false,
+        pending_candidate: None,
+    }
 }
 
 /// Ejecuta `cmd /C mklink <flag> <link> <target>` sin mostrar ventana de consola.
@@ -216,7 +151,14 @@ fn scan_size(path: &Path) -> Result<(u64, u64), String> {
     Ok((files, bytes))
 }
 
-/// Copia recursivamente un archivo o directorio en bloques de 256 KB reportando progreso real por SSE.
+fn is_sharing_violation(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(32) | Some(33))
+}
+
+/// Copia recursivamente en bloques de 256 KB reportando progreso real por SSE.
+/// Cuando `tolerate_locked` es `true`, si un archivo está bloqueado por otro proceso (`os error 32/33`),
+/// lo registra en la lista de bloqueados y continúa copiando el resto de los gigabytes para poder
+/// terminar en segundos al reiniciar Windows.
 fn copy_with_progress(
     src: &Path,
     dst: &Path,
@@ -225,28 +167,46 @@ fn copy_with_progress(
     job_id: &str,
     operation: &str,
     status_label: &str,
+    tolerate_locked: bool,
     tx: &broadcast::Sender<ProgressEvent>,
-) -> Result<(), String> {
+) -> Result<Vec<PathBuf>, String> {
     let start = Instant::now();
     let mut last_emit = Instant::now() - Duration::from_secs(1);
     let mut files_done = 0u64;
     let mut bytes_done = 0u64;
     let mut buf = vec![0u8; COPY_BUF_SIZE];
+    let mut locked_files: Vec<PathBuf> = Vec::new();
 
     let copy_single_file = |from: &Path,
                             to: &Path,
                             files_done: &mut u64,
                             bytes_done: &mut u64,
                             last_emit: &mut Instant,
-                            buf: &mut [u8]|
+                            buf: &mut [u8],
+                            locked_files: &mut Vec<PathBuf>|
      -> Result<(), String> {
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent).map_err(|e| {
                 format!("No se pudo crear carpeta destino {}: {}", parent.display(), e)
             })?;
         }
-        let mut reader = File::open(from)
-            .map_err(|e| format!("No se pudo abrir archivo origen {}: {}", from.display(), e))?;
+
+        let mut reader = match File::open(from) {
+            Ok(f) => f,
+            Err(e) if tolerate_locked && is_sharing_violation(&e) => {
+                locked_files.push(from.to_path_buf());
+                *files_done += 1;
+                return Ok(());
+            }
+            Err(e) => {
+                return Err(format!(
+                    "No se pudo abrir archivo origen {}: {}",
+                    from.display(),
+                    e
+                ));
+            }
+        };
+
         let mut writer = File::create(to)
             .map_err(|e| format!("No se pudo crear archivo destino {}: {}", to.display(), e))?;
 
@@ -256,9 +216,19 @@ fn copy_with_progress(
             .unwrap_or_else(|| from.to_string_lossy().to_string());
 
         loop {
-            let n = reader
-                .read(buf)
-                .map_err(|e| format!("Error leyendo {}: {}", from.display(), e))?;
+            let n = match reader.read(buf) {
+                Ok(n) => n,
+                Err(e) if tolerate_locked && is_sharing_violation(&e) => {
+                    drop(writer);
+                    let _ = fs::remove_file(to);
+                    locked_files.push(from.to_path_buf());
+                    *files_done += 1;
+                    return Ok(());
+                }
+                Err(e) => {
+                    return Err(format!("Error leyendo {}: {}", from.display(), e));
+                }
+            };
             if n == 0 {
                 break;
             }
@@ -280,21 +250,21 @@ fn copy_with_progress(
 
                 emit(
                     tx,
-                    ProgressEvent {
-                        job_id: job_id.to_string(),
-                        operation: operation.to_string(),
-                        phase: "moving".to_string(),
-                        message: status_label.to_string(),
-                        current_file: current_label.clone(),
-                        files_done: *files_done,
+                    make_progress(
+                        job_id,
+                        operation,
+                        "moving",
+                        status_label.to_string(),
+                        current_label.clone(),
+                        *files_done,
                         total_files,
-                        bytes_done: *bytes_done,
+                        *bytes_done,
                         total_bytes,
                         percent,
                         speed_bps,
-                        finished: false,
-                        error: None,
-                    },
+                        false,
+                        None,
+                    ),
                 );
                 *last_emit = Instant::now();
             }
@@ -308,7 +278,15 @@ fn copy_with_progress(
     };
 
     if src.is_file() {
-        copy_single_file(src, dst, &mut files_done, &mut bytes_done, &mut last_emit, &mut buf)?;
+        copy_single_file(
+            src,
+            dst,
+            &mut files_done,
+            &mut bytes_done,
+            &mut last_emit,
+            &mut buf,
+            &mut locked_files,
+        )?;
     } else {
         fs::create_dir_all(dst)
             .map_err(|e| format!("No se pudo crear carpeta destino {}: {}", dst.display(), e))?;
@@ -333,6 +311,7 @@ fn copy_with_progress(
                     &mut bytes_done,
                     &mut last_emit,
                     &mut buf,
+                    &mut locked_files,
                 )?;
             }
         }
@@ -342,24 +321,24 @@ fn copy_with_progress(
     let speed_bps = (bytes_done as f64 / elapsed_secs) as u64;
     emit(
         tx,
-        ProgressEvent {
-            job_id: job_id.to_string(),
-            operation: operation.to_string(),
-            phase: "moving".to_string(),
-            message: "Copia completada".to_string(),
-            current_file: String::new(),
+        make_progress(
+            job_id,
+            operation,
+            "moving",
+            "Copia principal completada".to_string(),
+            String::new(),
             files_done,
             total_files,
             bytes_done,
             total_bytes,
-            percent: 96.0,
+            96.0,
             speed_bps,
-            finished: false,
-            error: None,
-        },
+            false,
+            None,
+        ),
     );
 
-    Ok(())
+    Ok(locked_files)
 }
 
 fn remove_path_best_effort(path: &Path, is_file: bool) {
@@ -373,19 +352,31 @@ fn remove_path_best_effort(path: &Path, is_file: bool) {
     };
 }
 
-/// Flujo completo para crear un enlace soportando las 3 estrategias seleccionables por el usuario
-/// y garantizando rollback limpio si cualquier paso falla.
+enum CreateOutcome {
+    Done(LinkEntry),
+    NeedsReboot {
+        candidate: PendingJob,
+        reason: String,
+    },
+}
+
+/// Flujo único a prueba de fallos para crear enlaces:
+/// 1) Valida permisos, destino y espacio libre.
+/// 2) Cierra procesos aprobados (y los reabre automáticamente al terminar).
+/// 3) Copia todo el volumen pesado (99.9%) hacia `X:\mklink\<Nombre>` tolerando archivos bloqueados (`os error 32`).
+/// 4) Si todos los archivos se copiaron y logra liberar el origen al instante -> crea el enlace de inmediato.
+/// 5) Si algún proceso/driver sigue bloqueando la carpeta -> conserva la copia ya hecha y ofrece
+///    «Aplicar en el próximo reinicio» (RunOnce con sincronización delta en segundos) o «Cancelar y limpiar».
 pub fn execute_create_link(
     job_id: String,
     source_path_str: String,
     target_drive: String,
     link_type: LinkType,
-    strategy: MoveStrategy,
     kill_pids: Vec<u32>,
     tx: broadcast::Sender<ProgressEvent>,
 ) {
     let mut closed_processes: Vec<ClosedProcessInfo> = Vec::new();
-    let mut run = || -> Result<LinkEntry, String> {
+    let mut run = || -> Result<CreateOutcome, String> {
         let source = PathBuf::from(source_path_str.trim());
         let drive = normalize_drive(&target_drive);
 
@@ -432,28 +423,27 @@ pub fn execute_create_link(
             .ok_or_else(|| "No se pudo determinar el nombre de la carpeta/archivo origen.".to_string())?
             .to_string();
 
-        // Validar destino antes de tocar el origen (evita crear carpetas `_2` por restos no registrados)
         let target = resolve_target_path(&drive, &base_name)?;
 
         // 1. Cerrar procesos aprobados inicialmente
         if !kill_pids.is_empty() {
             emit(
                 &tx,
-                ProgressEvent {
-                    job_id: job_id.clone(),
-                    operation: "create".to_string(),
-                    phase: "closing_processes".to_string(),
-                    message: format!("Cerrando {} proceso(s) autorizados...", kill_pids.len()),
-                    current_file: String::new(),
-                    files_done: 0,
-                    total_files: 0,
-                    bytes_done: 0,
-                    total_bytes: 0,
-                    percent: 2.0,
-                    speed_bps: 0,
-                    finished: false,
-                    error: None,
-                },
+                make_progress(
+                    &job_id,
+                    "create",
+                    "closing_processes",
+                    format!("Cerrando {} proceso(s) autorizados...", kill_pids.len()),
+                    String::new(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    2.0,
+                    0,
+                    false,
+                    None,
+                ),
             );
             closed_processes.extend(terminate_processes(&kill_pids)?);
         }
@@ -461,21 +451,21 @@ pub fn execute_create_link(
         // 2. Escanear tamaño y verificar espacio libre
         emit(
             &tx,
-            ProgressEvent {
-                job_id: job_id.clone(),
-                operation: "create".to_string(),
-                phase: "scanning".to_string(),
-                message: "Analizando archivos y calculando tamaño...".to_string(),
-                current_file: source.to_string_lossy().to_string(),
-                files_done: 0,
-                total_files: 0,
-                bytes_done: 0,
-                total_bytes: 0,
-                percent: 5.0,
-                speed_bps: 0,
-                finished: false,
-                error: None,
-            },
+            make_progress(
+                &job_id,
+                "create",
+                "scanning",
+                "Analizando archivos y calculando espacio...".to_string(),
+                source.to_string_lossy().to_string(),
+                0,
+                0,
+                0,
+                0,
+                5.0,
+                0,
+                false,
+                None,
+            ),
         );
 
         let (total_files, total_bytes) = scan_size(&source)?;
@@ -496,259 +486,139 @@ pub fn execute_create_link(
         fs::create_dir_all(&mklink_root)
             .map_err(|e| format!("No se pudo crear {}: {}", mklink_root.display(), e))?;
 
+        // 3. Copia tolerante: transfiere el 99.9% de los archivos sin tirar el progreso si alguno está en uso
+        let locked_files = match copy_with_progress(
+            &source,
+            &target,
+            total_files,
+            total_bytes,
+            &job_id,
+            "create",
+            "Copiando archivos a la unidad destino...",
+            true,
+            &tx,
+        ) {
+            Ok(locked) => locked,
+            Err(err) => {
+                remove_path_best_effort(&target, is_file);
+                return Err(format!("{} (Se limpió la copia parcial en destino).", err));
+            }
+        };
+
+        let make_candidate = |locked_count: u64| PendingJob {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: base_name.clone(),
+            source_path: source.to_string_lossy().to_string(),
+            target_path: target.to_string_lossy().to_string(),
+            drive: drive.clone(),
+            link_type,
+            is_file,
+            locked_files_count: locked_count,
+            total_bytes,
+            total_files,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+
+        // Si hubo archivos bloqueados durante la copia, ofrecer finalizar en el próximo reinicio
+        // conservando toda la copia pesada ya hecha en destino.
+        if !locked_files.is_empty() {
+            let count = locked_files.len() as u64;
+            return Ok(CreateOutcome::NeedsReboot {
+                candidate: make_candidate(count),
+                reason: format!(
+                    "Se copiaron los archivos disponibles a {}, pero {} archivo(s) siguen bloqueados por un proceso o driver del sistema. Puedes finalizar el enlace automáticamente en el próximo reinicio en cuestión de segundos.",
+                    target.display(),
+                    count
+                ),
+            });
+        }
+
+        // 4. Intentar intercambio en vivo: cerrar procesos rezagados -> renombrar -> mklink
+        emit(
+            &tx,
+            make_progress(
+                &job_id,
+                "create",
+                "closing_processes",
+                "Cerrando procesos activos e intentando enlace en vivo...".to_string(),
+                source.to_string_lossy().to_string(),
+                total_files,
+                total_files,
+                total_bytes,
+                total_bytes,
+                97.0,
+                0,
+                false,
+                None,
+            ),
+        );
+
+        closed_processes.extend(close_locking_before_link(&source, &kill_pids));
+
         let short_id = &uuid::Uuid::new_v4().to_string()[..8];
         let staging_source = PathBuf::from(format!("{}.__mklink_tmp_{}", source.display(), short_id));
 
-        // 3. Ejecutar la estrategia elegida por el usuario
-        match strategy {
-            MoveStrategy::Isolate => {
-                // MODO 1: Aislamiento estricto antes de copiar
-                if let Err(e) = fs::rename(&source, &staging_source) {
-                    return Err(format!(
-                        "No se pudo aislar la carpeta origen ({}). Prueba el modo 'Solo lectura' o 'Detener procesos antes del enlace'.",
-                        e
-                    ));
-                }
-                let path_guard = SourcePathGuard::acquire(&source);
-
-                if let Err(err) = copy_with_progress(
-                    &staging_source,
-                    &target,
-                    total_files,
-                    total_bytes,
-                    &job_id,
-                    "create",
-                    "Moviendo archivos (ruta origen aislada)...",
-                    &tx,
-                ) {
-                    remove_path_best_effort(&target, is_file);
-                    drop(path_guard);
-                    let _ = fs::rename(&staging_source, &source);
-                    return Err(format!("{} (Rollback aplicado: origen restaurado y destino limpio).", err));
-                }
-
-                emit(
-                    &tx,
-                    ProgressEvent {
-                        job_id: job_id.clone(),
-                        operation: "create".to_string(),
-                        phase: "linking".to_string(),
-                        message: format!("Creando enlace {} con mklink...", link_type.as_flag()),
-                        current_file: target.to_string_lossy().to_string(),
-                        files_done: total_files,
-                        total_files,
-                        bytes_done: total_bytes,
-                        total_bytes,
-                        percent: 97.0,
-                        speed_bps: 0,
-                        finished: false,
-                        error: None,
-                    },
-                );
-
-                if let Some(guard) = path_guard {
-                    guard.release();
-                }
-
-                if let Err(err) = run_mklink(link_type, &source, &target) {
-                    remove_path_best_effort(&target, is_file);
-                    let _ = fs::rename(&staging_source, &source);
-                    return Err(err);
-                }
-
-                remove_path_best_effort(&staging_source, is_file);
-            }
-
-            MoveStrategy::ReadOnly => {
-                // MODO 2: Solo lectura durante la copia para evitar escritura
-                emit(
-                    &tx,
-                    ProgressEvent {
-                        job_id: job_id.clone(),
-                        operation: "create".to_string(),
-                        phase: "scanning".to_string(),
-                        message: "Activando solo lectura en carpeta origen para evitar escritura...".to_string(),
-                        current_file: source.to_string_lossy().to_string(),
-                        files_done: 0,
-                        total_files,
-                        bytes_done: 0,
-                        total_bytes,
-                        percent: 7.0,
-                        speed_bps: 0,
-                        finished: false,
-                        error: None,
-                    },
-                );
-
-                let modified_files = set_tree_readonly(&source);
-
-                if let Err(err) = copy_with_progress(
-                    &source,
-                    &target,
-                    total_files,
-                    total_bytes,
-                    &job_id,
-                    "create",
-                    "Copiando archivos (origen en solo lectura)...",
-                    &tx,
-                ) {
-                    restore_writable(&modified_files);
-                    remove_path_best_effort(&target, is_file);
-                    return Err(format!(
-                        "{} (Se restauró el permiso de escritura en origen y se limpió el destino).",
-                        err
-                    ));
-                }
-
-                // Quitar solo lectura temporal tanto en destino como en origen para poder reemplazar
-                restore_writable_in_target(&source, &target, &modified_files);
-                restore_writable(&modified_files);
-
-                emit(
-                    &tx,
-                    ProgressEvent {
-                        job_id: job_id.clone(),
-                        operation: "create".to_string(),
-                        phase: "closing_processes".to_string(),
-                        message: "Cerrando procesos activos y creando enlace...".to_string(),
-                        current_file: source.to_string_lossy().to_string(),
-                        files_done: total_files,
-                        total_files,
-                        bytes_done: total_bytes,
-                        total_bytes,
-                        percent: 97.0,
-                        speed_bps: 0,
-                        finished: false,
-                        error: None,
-                    },
-                );
-
-                closed_processes.extend(close_locking_before_link(&source, &kill_pids));
-
-                if let Err(e) = fs::rename(&source, &staging_source) {
-                    remove_path_best_effort(&target, is_file);
-                    return Err(format!(
-                        "No se pudo liberar la carpeta origen tras la copia ({}). Destino limpiado.",
-                        e
-                    ));
-                }
-
-                if let Err(err) = run_mklink(link_type, &source, &target) {
-                    remove_path_best_effort(&target, is_file);
-                    let _ = fs::rename(&staging_source, &source);
-                    return Err(err);
-                }
-
-                remove_path_best_effort(&staging_source, is_file);
-            }
-
-            MoveStrategy::CloseBeforeLink => {
-                // MODO 3: Copiar primero, cerrar procesos justo antes del enlace,
-                // verificar que la ruta origen queda vacía/libre y ejecutar mklink en una fracción de segundo
-                if let Err(err) = copy_with_progress(
-                    &source,
-                    &target,
-                    total_files,
-                    total_bytes,
-                    &job_id,
-                    "create",
-                    "Copiando archivos a la unidad destino...",
-                    &tx,
-                ) {
-                    remove_path_best_effort(&target, is_file);
-                    return Err(format!("{} (Se limpió la copia parcial en destino).", err));
-                }
-
-                emit(
-                    &tx,
-                    ProgressEvent {
-                        job_id: job_id.clone(),
-                        operation: "create".to_string(),
-                        phase: "closing_processes".to_string(),
-                        message: "Deteniendo procesos en uso justo antes del enlace...".to_string(),
-                        current_file: source.to_string_lossy().to_string(),
-                        files_done: total_files,
-                        total_files,
-                        bytes_done: total_bytes,
-                        total_bytes,
-                        percent: 97.0,
-                        speed_bps: 0,
-                        finished: false,
-                        error: None,
-                    },
-                );
-
-                // 1) Cerrar procesos que estén usando la carpeta justo antes del enlace
-                closed_processes.extend(close_locking_before_link(&source, &kill_pids));
-
-                // 2) Mover atómicamente el origen a respaldo temporal (libera y vacía la ruta en <1ms)
-                if let Err(e) = fs::rename(&source, &staging_source) {
-                    // Segundo intento rápido tras cerrar procesos rezagados
-                    closed_processes.extend(close_locking_before_link(&source, &kill_pids));
-                    if let Err(e2) = fs::rename(&source, &staging_source) {
-                        remove_path_best_effort(&target, is_file);
-                        return Err(format!(
-                            "Un proceso impidió liberar la carpeta origen justo antes del enlace ({} / {}). Se limpió el destino y tus datos originales siguen intactos.",
-                            e, e2
-                        ));
-                    }
-                }
-
-                // 3) Comprobar explícitamente que la ruta origen está libre/vacía antes de mklink
-                if source.exists() {
-                    let _ = fs::rename(&staging_source, &source);
-                    remove_path_best_effort(&target, is_file);
-                    return Err("La ruta origen volvió a ocuparse antes de crear el enlace. Rollback aplicado.".to_string());
-                }
-
-                // 4) Crear el enlace en una fracción de segundo
-                emit(
-                    &tx,
-                    ProgressEvent {
-                        job_id: job_id.clone(),
-                        operation: "create".to_string(),
-                        phase: "linking".to_string(),
-                        message: format!("Ruta libre comprobada. Creando enlace {} al instante...", link_type.as_flag()),
-                        current_file: target.to_string_lossy().to_string(),
-                        files_done: total_files,
-                        total_files,
-                        bytes_done: total_bytes,
-                        total_bytes,
-                        percent: 98.0,
-                        speed_bps: 0,
-                        finished: false,
-                        error: None,
-                    },
-                );
-
-                if let Err(err) = run_mklink(link_type, &source, &target) {
-                    remove_path_best_effort(&target, is_file);
-                    let _ = fs::rename(&staging_source, &source);
-                    return Err(err);
-                }
-
-                remove_path_best_effort(&staging_source, is_file);
+        if fs::rename(&source, &staging_source).is_err() {
+            // Reintento rápido tras cerrar procesos rezagados
+            closed_processes.extend(close_locking_before_link(&source, &kill_pids));
+            if fs::rename(&source, &staging_source).is_err() {
+                // La carpeta sigue retenida por Windows/driver: ofrecer finalizar al reiniciar
+                // conservando el 100% ya copiado en destino.
+                return Ok(CreateOutcome::NeedsReboot {
+                    candidate: make_candidate(0),
+                    reason: format!(
+                        "Todos los datos ya se copiaron a {}, pero un proceso o driver mantiene abierta la carpeta origen. Puedes aplicar el enlace automáticamente al reiniciar Windows en menos de un segundo.",
+                        target.display()
+                    ),
+                });
             }
         }
 
-        // 4. Registrar en <DRIVE>:\mklink\mklink.json
         emit(
             &tx,
-            ProgressEvent {
-                job_id: job_id.clone(),
-                operation: "create".to_string(),
-                phase: "manifest".to_string(),
-                message: format!("Registrando enlace en {}\\mklink\\mklink.json...", drive),
-                current_file: String::new(),
-                files_done: total_files,
+            make_progress(
+                &job_id,
+                "create",
+                "linking",
+                format!("Creando enlace {} con mklink...", link_type.as_flag()),
+                target.to_string_lossy().to_string(),
                 total_files,
-                bytes_done: total_bytes,
+                total_files,
                 total_bytes,
-                percent: 99.0,
-                speed_bps: 0,
-                finished: false,
-                error: None,
-            },
+                total_bytes,
+                98.0,
+                0,
+                false,
+                None,
+            ),
+        );
+
+        if let Err(err) = run_mklink(link_type, &source, &target) {
+            remove_path_best_effort(&target, is_file);
+            let _ = fs::rename(&staging_source, &source);
+            return Err(err);
+        }
+
+        remove_path_best_effort(&staging_source, is_file);
+
+        // 5. Registrar en <DRIVE>:\mklink\mklink.json
+        emit(
+            &tx,
+            make_progress(
+                &job_id,
+                "create",
+                "manifest",
+                format!("Registrando enlace en {}\\mklink\\mklink.json...", drive),
+                String::new(),
+                total_files,
+                total_files,
+                total_bytes,
+                total_bytes,
+                99.0,
+                0,
+                false,
+                None,
+            ),
         );
 
         let entry = LinkEntry {
@@ -764,7 +634,7 @@ pub fn execute_create_link(
         };
 
         upsert_entry(&drive, entry.clone())?;
-        Ok(entry)
+        Ok(CreateOutcome::Done(entry))
     };
 
     let outcome = run();
@@ -776,50 +646,72 @@ pub fn execute_create_link(
     };
 
     match outcome {
-        Ok(entry) => {
+        Ok(CreateOutcome::Done(entry)) => {
             emit(
                 &tx,
-                ProgressEvent {
-                    job_id,
-                    operation: "create".to_string(),
-                    phase: "done".to_string(),
-                    message: format!(
+                make_progress(
+                    &job_id,
+                    "create",
+                    "done",
+                    format!(
                         "Enlace {} creado correctamente: {} → {}.{}",
                         entry.link_type.as_flag(),
                         entry.source_path,
                         entry.target_path,
                         relaunch_note
                     ),
-                    current_file: String::new(),
-                    files_done: entry.file_count,
-                    total_files: entry.file_count,
-                    bytes_done: entry.size_bytes,
-                    total_bytes: entry.size_bytes,
-                    percent: 100.0,
+                    String::new(),
+                    entry.file_count,
+                    entry.file_count,
+                    entry.size_bytes,
+                    entry.size_bytes,
+                    100.0,
+                    0,
+                    true,
+                    None,
+                ),
+            );
+        }
+        Ok(CreateOutcome::NeedsReboot { candidate, reason }) => {
+            emit(
+                &tx,
+                ProgressEvent {
+                    job_id,
+                    operation: "create".to_string(),
+                    phase: "needs_reboot".to_string(),
+                    message: format!("{}{}", reason, relaunch_note),
+                    current_file: candidate.target_path.clone(),
+                    files_done: candidate.total_files,
+                    total_files: candidate.total_files,
+                    bytes_done: candidate.total_bytes,
+                    total_bytes: candidate.total_bytes,
+                    percent: 98.0,
                     speed_bps: 0,
                     finished: true,
                     error: None,
+                    needs_reboot: true,
+                    pending_candidate: Some(candidate),
                 },
             );
         }
         Err(err) => {
             emit(
                 &tx,
-                ProgressEvent {
-                    job_id,
-                    operation: "create".to_string(),
-                    phase: "error".to_string(),
-                    message: "Error al crear el enlace".to_string(),
-                    current_file: String::new(),
-                    files_done: 0,
-                    total_files: 0,
-                    bytes_done: 0,
-                    total_bytes: 0,
-                    percent: 0.0,
-                    speed_bps: 0,
-                    finished: true,
-                    error: Some(format!("{}{}", err, relaunch_note)),
-                },
+                make_progress(
+                    &job_id,
+                    "create",
+                    "error",
+                    "Error al crear el enlace".to_string(),
+                    String::new(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    0,
+                    true,
+                    Some(format!("{}{}", err, relaunch_note)),
+                ),
             );
         }
     }
@@ -858,47 +750,45 @@ pub fn execute_undo_link(
             ));
         }
 
-        // 1. Cerrar procesos autorizados
         if !kill_pids.is_empty() {
             emit(
                 &tx,
-                ProgressEvent {
-                    job_id: job_id.clone(),
-                    operation: "undo".to_string(),
-                    phase: "closing_processes".to_string(),
-                    message: format!("Cerrando {} proceso(s) autorizados...", kill_pids.len()),
-                    current_file: String::new(),
-                    files_done: 0,
-                    total_files: 0,
-                    bytes_done: 0,
-                    total_bytes: 0,
-                    percent: 3.0,
-                    speed_bps: 0,
-                    finished: false,
-                    error: None,
-                },
+                make_progress(
+                    &job_id,
+                    "undo",
+                    "closing_processes",
+                    format!("Cerrando {} proceso(s) autorizados...", kill_pids.len()),
+                    String::new(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    3.0,
+                    0,
+                    false,
+                    None,
+                ),
             );
             closed_processes.extend(terminate_processes(&kill_pids)?);
         }
 
-        // 2. Escanear tamaño en destino y comprobar espacio libre en la unidad origen
         emit(
             &tx,
-            ProgressEvent {
-                job_id: job_id.clone(),
-                operation: "undo".to_string(),
-                phase: "scanning".to_string(),
-                message: "Calculando tamaño de los archivos a restaurar...".to_string(),
-                current_file: target.to_string_lossy().to_string(),
-                files_done: 0,
-                total_files: 0,
-                bytes_done: 0,
-                total_bytes: 0,
-                percent: 6.0,
-                speed_bps: 0,
-                finished: false,
-                error: None,
-            },
+            make_progress(
+                &job_id,
+                "undo",
+                "scanning",
+                "Calculando tamaño de los archivos a restaurar...".to_string(),
+                target.to_string_lossy().to_string(),
+                0,
+                0,
+                0,
+                0,
+                6.0,
+                0,
+                false,
+                None,
+            ),
         );
 
         let (total_files, total_bytes) = scan_size(&target)?;
@@ -916,7 +806,6 @@ pub fn execute_undo_link(
             }
         }
 
-        // 3. Copiar a carpeta temporal junto al origen antes de quitar el enlace
         if let Some(parent) = source.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("No se pudo crear carpeta padre {}: {}", parent.display(), e))?;
@@ -933,13 +822,13 @@ pub fn execute_undo_link(
             &job_id,
             "undo",
             "Restaurando archivos a la unidad original...",
+            false,
             &tx,
         ) {
             remove_path_best_effort(&staging_restore, entry.is_file);
             return Err(format!("Error devolviendo archivos (enlace intacto): {}", err));
         }
 
-        // 4. Cerrar procesos justo antes del intercambio, quitar enlace y renombrar al instante
         closed_processes.extend(close_locking_before_link(&source, &kill_pids));
 
         if entry.is_file {
@@ -968,24 +857,23 @@ pub fn execute_undo_link(
             return Err(format!("No se pudo finalizar la restauración en origen (enlace restaurado): {}", e));
         }
 
-        // 5. Limpiar destino en <DRIVE>:\mklink y eliminar del manifest
         emit(
             &tx,
-            ProgressEvent {
-                job_id: job_id.clone(),
-                operation: "undo".to_string(),
-                phase: "manifest".to_string(),
-                message: "Limpiando respaldo y actualizando manifest...".to_string(),
-                current_file: String::new(),
-                files_done: total_files,
+            make_progress(
+                &job_id,
+                "undo",
+                "manifest",
+                "Limpiando respaldo y actualizando manifest...".to_string(),
+                String::new(),
                 total_files,
-                bytes_done: total_bytes,
+                total_files,
                 total_bytes,
-                percent: 98.0,
-                speed_bps: 0,
-                finished: false,
-                error: None,
-            },
+                total_bytes,
+                98.0,
+                0,
+                false,
+                None,
+            ),
         );
 
         remove_path_best_effort(&target, entry.is_file);
@@ -1006,45 +894,44 @@ pub fn execute_undo_link(
         Ok(entry) => {
             emit(
                 &tx,
-                ProgressEvent {
-                    job_id,
-                    operation: "undo".to_string(),
-                    phase: "done".to_string(),
-                    message: format!(
+                make_progress(
+                    &job_id,
+                    "undo",
+                    "done",
+                    format!(
                         "Enlace deshecho correctamente. Datos restaurados en {}.{}",
-                        entry.source_path,
-                        relaunch_note
+                        entry.source_path, relaunch_note
                     ),
-                    current_file: String::new(),
-                    files_done: entry.file_count,
-                    total_files: entry.file_count,
-                    bytes_done: entry.size_bytes,
-                    total_bytes: entry.size_bytes,
-                    percent: 100.0,
-                    speed_bps: 0,
-                    finished: true,
-                    error: None,
-                },
+                    String::new(),
+                    entry.file_count,
+                    entry.file_count,
+                    entry.size_bytes,
+                    entry.size_bytes,
+                    100.0,
+                    0,
+                    true,
+                    None,
+                ),
             );
         }
         Err(err) => {
             emit(
                 &tx,
-                ProgressEvent {
-                    job_id,
-                    operation: "undo".to_string(),
-                    phase: "error".to_string(),
-                    message: "Error al deshacer el enlace".to_string(),
-                    current_file: String::new(),
-                    files_done: 0,
-                    total_files: 0,
-                    bytes_done: 0,
-                    total_bytes: 0,
-                    percent: 0.0,
-                    speed_bps: 0,
-                    finished: true,
-                    error: Some(format!("{}{}", err, relaunch_note)),
-                },
+                make_progress(
+                    &job_id,
+                    "undo",
+                    "error",
+                    "Error al deshacer el enlace".to_string(),
+                    String::new(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    0,
+                    true,
+                    Some(format!("{}{}", err, relaunch_note)),
+                ),
             );
         }
     }
@@ -1078,6 +965,7 @@ pub fn execute_restore_links(
 
         let total = selected.len() as u64;
         if total == 0 {
+            let _ = relaunch_closed_processes(&closed_restore);
             return Err("No hay enlaces seleccionados para restaurar.".to_string());
         }
 
@@ -1090,21 +978,21 @@ pub fn execute_restore_links(
 
             emit(
                 &tx,
-                ProgressEvent {
-                    job_id: job_id.clone(),
-                    operation: "restore".to_string(),
-                    phase: "linking".to_string(),
-                    message: format!("Recreando ({}/{}) {}...", idx + 1, total, entry.name),
-                    current_file: entry.source_path.clone(),
-                    files_done: idx as u64,
-                    total_files: total,
-                    bytes_done: 0,
-                    total_bytes: 0,
-                    percent: ((idx as f64 / total as f64) * 100.0).min(98.0),
-                    speed_bps: 0,
-                    finished: false,
-                    error: None,
-                },
+                make_progress(
+                    &job_id,
+                    "restore",
+                    "linking",
+                    format!("Recreando ({}/{}) {}...", idx + 1, total, entry.name),
+                    entry.source_path.clone(),
+                    idx as u64,
+                    total,
+                    0,
+                    0,
+                    ((idx as f64 / total as f64) * 100.0).min(98.0),
+                    0,
+                    false,
+                    None,
+                ),
             );
 
             if !target.exists() {
@@ -1171,41 +1059,41 @@ pub fn execute_restore_links(
             };
             emit(
                 &tx,
-                ProgressEvent {
-                    job_id,
-                    operation: "restore".to_string(),
-                    phase: "done".to_string(),
-                    message: msg,
-                    current_file: String::new(),
-                    files_done: restored as u64,
-                    total_files: restored as u64,
-                    bytes_done: 0,
-                    total_bytes: 0,
-                    percent: 100.0,
-                    speed_bps: 0,
-                    finished: true,
-                    error: None,
-                },
+                make_progress(
+                    &job_id,
+                    "restore",
+                    "done",
+                    msg,
+                    String::new(),
+                    restored as u64,
+                    restored as u64,
+                    0,
+                    0,
+                    100.0,
+                    0,
+                    true,
+                    None,
+                ),
             );
         }
         Err(err) => {
             emit(
                 &tx,
-                ProgressEvent {
-                    job_id,
-                    operation: "restore".to_string(),
-                    phase: "error".to_string(),
-                    message: "Error al recrear los enlaces".to_string(),
-                    current_file: String::new(),
-                    files_done: 0,
-                    total_files: 0,
-                    bytes_done: 0,
-                    total_bytes: 0,
-                    percent: 0.0,
-                    speed_bps: 0,
-                    finished: true,
-                    error: Some(err),
-                },
+                make_progress(
+                    &job_id,
+                    "restore",
+                    "error",
+                    "Error al recrear los enlaces".to_string(),
+                    String::new(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.0,
+                    0,
+                    true,
+                    Some(err),
+                ),
             );
         }
     }
